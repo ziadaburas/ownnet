@@ -1,0 +1,143 @@
+package com.owntek.ownnet
+
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.VpnService
+import android.os.Build
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.ui.Modifier
+import androidx.core.content.ContextCompat
+import com.owntek.ownnet.ui.MainNav
+import com.owntek.ownnet.ui.theme.OwnNetTheme
+
+class MainActivity : ComponentActivity() {
+
+    companion object {
+        const val EXTRA_AUTO_START_VPN = "com.owntek.ownnet.EXTRA_AUTO_START_VPN"
+        const val EXTRA_AUTO_START_SPEED = "com.owntek.ownnet.EXTRA_AUTO_START_SPEED"
+        const val EXTRA_AUTO_START_PROFILE_ID = "com.owntek.ownnet.EXTRA_AUTO_START_PROFILE_ID"
+        const val EXTRA_AUTO_ENABLE_FIREWALL = "com.owntek.ownnet.EXTRA_AUTO_ENABLE_FIREWALL"
+    }
+
+    private var pendingStartVpn = false
+    private var pendingProfileId: Long = -1L
+    private var pendingEnableFirewall = false
+    private var pendingStartSpeed = false
+
+    private val vpnPermission = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val shouldStart = pendingStartVpn && result.resultCode == RESULT_OK
+        val profId = pendingProfileId
+        val enableFw = pendingEnableFirewall
+        pendingStartVpn = false
+        pendingProfileId = -1L
+        pendingEnableFirewall = false
+        if (shouldStart) {
+            startVpn(profId, enableFw)
+        }
+        requestNotificationPermissionIfNeeded()
+    }
+    private val notifPermission = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val shouldStart = pendingStartSpeed && granted
+        pendingStartSpeed = false
+        if (shouldStart) {
+            startSpeedMonitor()
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        handleLaunchIntent(intent)
+        setContent {
+            OwnNetTheme {
+                Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                    MainNav()
+                }
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleLaunchIntent(intent)
+    }
+
+    private fun handleLaunchIntent(launchIntent: Intent?) {
+        val autoStartVpn = launchIntent?.getBooleanExtra(EXTRA_AUTO_START_VPN, false) == true
+        val autoStartSpeed = launchIntent?.getBooleanExtra(EXTRA_AUTO_START_SPEED, false) == true
+        val autoProfileId = launchIntent?.getLongExtra(EXTRA_AUTO_START_PROFILE_ID, -1L) ?: -1L
+        val autoEnableFirewall = launchIntent?.getBooleanExtra(EXTRA_AUTO_ENABLE_FIREWALL, false) == true
+        launchIntent?.removeExtra(EXTRA_AUTO_START_VPN)
+        launchIntent?.removeExtra(EXTRA_AUTO_START_SPEED)
+        launchIntent?.removeExtra(EXTRA_AUTO_START_PROFILE_ID)
+        launchIntent?.removeExtra(EXTRA_AUTO_ENABLE_FIREWALL)
+
+        if (autoStartSpeed) {
+            pendingStartSpeed = true
+        }
+
+        // طلب إذن VPN فقط إذا لم يكن ممنوحاً بالفعل (prepare يعيد null إذا كان ممنوحاً)
+        val prepareIntent = runCatching { VpnService.prepare(this) }.getOrNull()
+        if (prepareIntent != null) {
+            if (autoStartVpn) {
+                pendingStartVpn = true
+                pendingProfileId = autoProfileId
+                pendingEnableFirewall = autoEnableFirewall
+            }
+            vpnPermission.launch(prepareIntent)
+        } else {
+            if (autoStartVpn) startVpn(autoProfileId, autoEnableFirewall)
+            requestNotificationPermissionIfNeeded()
+        }
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED
+        ) {
+            notifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else if (pendingStartSpeed) {
+            pendingStartSpeed = false
+            startSpeedMonitor()
+        }
+    }
+
+    fun startVpn(profileId: Long = -1L, enableFirewall: Boolean = false) {
+        val intent = Intent(this, com.owntek.ownnet.vpn.NetVpnService::class.java)
+            .setAction(com.owntek.ownnet.vpn.NetVpnService.ACTION_START)
+        if (profileId > 0L) {
+            intent.putExtra(com.owntek.ownnet.vpn.NetVpnService.EXTRA_ACTIVATE_PROFILE_ID, profileId)
+        }
+        if (enableFirewall) {
+            intent.putExtra(com.owntek.ownnet.vpn.NetVpnService.EXTRA_ENABLE_FIREWALL, true)
+        }
+        ContextCompat.startForegroundService(this, intent)
+    }
+
+    fun stopVpn() {
+        startService(
+            Intent(this, com.owntek.ownnet.vpn.NetVpnService::class.java)
+                .setAction(com.owntek.ownnet.vpn.NetVpnService.ACTION_STOP)
+        )
+    }
+
+    fun startSpeedMonitor() {
+        ContextCompat.startForegroundService(
+            this,
+            Intent(this, com.owntek.ownnet.speed.SpeedNotificationService::class.java)
+                .setAction(com.owntek.ownnet.speed.SpeedNotificationService.ACTION_START)
+        )
+    }
+}

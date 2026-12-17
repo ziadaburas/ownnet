@@ -16,6 +16,8 @@ import java.net.NetworkInterface
  */
 object NetworkSpeedReader {
 
+    private val WHITESPACE_REGEX = Regex("\\s+")
+
     private data class IfaceStats(val name: String, val rx: Long, val tx: Long)
 
     fun readBytes(context: Context, sources: Set<SpeedSource>): Pair<Long, Long> {
@@ -23,14 +25,30 @@ object NetworkSpeedReader {
 
         val totalRx = TrafficStats.getTotalRxBytes().coerceAtLeast(0L)
         val totalTx = TrafficStats.getTotalTxBytes().coerceAtLeast(0L)
-
-        // عند تحديد جميع المصادر نستخدم المجموع الكلي المباشر من النظام
-        if (sources.size == SpeedSource.entries.size) {
-            return totalRx to totalTx
-        }
-
         val mobileRx = TrafficStats.getMobileRxBytes().coerceAtLeast(0L)
         val mobileTx = TrafficStats.getMobileTxBytes().coerceAtLeast(0L)
+
+        // عند تحديد جميع المصادر نفضّل جمع الواجهات الحقيقية (دون tun0) لمنع المضاعفة أثناء تشغيل VPN على الأجهزة القديمة
+        if (sources.size == SpeedSource.entries.size) {
+            val ifaceList = readInterfaceStats()
+            if (ifaceList.isNotEmpty()) {
+                var nonMobRx = 0L
+                var nonMobTx = 0L
+                var matched = false
+                for (iface in ifaceList) {
+                    val cat = classifyNonMobileInterface(iface.name, hasDedicatedHotspotIface = false, softApInterfaces = emptySet())
+                    if (cat != null) {
+                        matched = true
+                        nonMobRx += iface.rx
+                        nonMobTx += iface.tx
+                    }
+                }
+                if (matched) {
+                    return (mobileRx + nonMobRx) to (mobileTx + nonMobTx)
+                }
+            }
+            return totalRx to totalTx
+        }
 
         var rxSum = 0L
         var txSum = 0L
@@ -115,7 +133,7 @@ object NetworkSpeedReader {
             val colonIdx = line.indexOf(':')
             if (colonIdx <= 0) return@forEachLine
             val name = line.substring(0, colonIdx).trim()
-            val parts = line.substring(colonIdx + 1).trim().split(Regex("\\s+"))
+            val parts = line.substring(colonIdx + 1).trim().split(WHITESPACE_REGEX)
             if (parts.size >= 9) {
                 val rx = parts[0].toLongOrNull() ?: return@forEachLine
                 val tx = parts[8].toLongOrNull() ?: return@forEachLine

@@ -10,10 +10,12 @@ import android.net.ConnectivityManager
 import android.os.Build
 import android.os.Process
 import androidx.annotation.RequiresApi
+import com.owntek.ownnet.util.ArabicLocale
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 enum class StatsPeriod {
     TODAY,
@@ -251,6 +253,9 @@ object UsageStatsRepository {
     private const val MAX_MANUAL_HOURLY_SPAN_MS = 72L * ONE_HOUR_MS
     private const val MAX_DAILY_SPAN_MS = 62L * ONE_DAY_MS
 
+    /** كاش مؤقت لمعلومات الـ UID لتجنب استدعاءات PackageManager المتكررة عند تغيير الفترات أو الفلاتر. */
+    private val uidInfoCache = ConcurrentHashMap<Int, Triple<String, String, Boolean>>()
+
     fun isSupported(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
 
     fun hasUsageAccess(context: Context): Boolean {
@@ -444,24 +449,29 @@ object UsageStatsRepository {
         val prevWifi = queryDeviceSummary(nsm, ConnectivityManager.TYPE_WIFI, prevStart, prevEnd)
         val prevMobile = queryDeviceSummary(nsm, ConnectivityManager.TYPE_MOBILE, prevStart, prevEnd)
 
-        // 3) التوزيع الزمني حسب الفترات (ساعة / يوم / أسبوع)
-        val timeline = windows.map { w ->
-            val wStats = queryDeviceSummary(nsm, ConnectivityManager.TYPE_WIFI, w.startMs, w.endMs)
-            val mStats = queryDeviceSummary(nsm, ConnectivityManager.TYPE_MOBILE, w.startMs, w.endMs)
-            TimelineBucket(
-                startMs = w.startMs,
-                endMs = w.endMs,
-                shortLabel = w.shortLabel,
-                dateLabel = w.dateLabel,
-                timeLabel = w.timeLabel,
-                fullLabel = w.fullLabel,
-                wifiRx = wStats.rxBytes,
-                wifiTx = wStats.txBytes,
-                mobileRx = mStats.rxBytes,
-                mobileTx = mStats.txBytes,
-                wifiPackets = wStats.rxPackets + wStats.txPackets,
-                mobilePackets = mStats.rxPackets + mStats.txPackets
-            )
+        // 3) التوزيع الزمني حسب الفترات (ساعة / يوم / أسبوع):
+        // عند كثرة الفترات (> 10)، نستخدم استعلاماً واحداً (queryDetails) بدلاً من عشرات استعلامات IPC المتسلسلة
+        val timeline = if (windows.size > 10) {
+            buildTimelineViaSingleQuery(nsm, startMs, safeEnd, windows, wifiSummary, mobileSummary)
+        } else {
+            windows.map { w ->
+                val wStats = queryDeviceSummary(nsm, ConnectivityManager.TYPE_WIFI, w.startMs, w.endMs)
+                val mStats = queryDeviceSummary(nsm, ConnectivityManager.TYPE_MOBILE, w.startMs, w.endMs)
+                TimelineBucket(
+                    startMs = w.startMs,
+                    endMs = w.endMs,
+                    shortLabel = w.shortLabel,
+                    dateLabel = w.dateLabel,
+                    timeLabel = w.timeLabel,
+                    fullLabel = w.fullLabel,
+                    wifiRx = wStats.rxBytes,
+                    wifiTx = wStats.txBytes,
+                    mobileRx = mStats.rxBytes,
+                    mobileTx = mStats.txBytes,
+                    wifiPackets = wStats.rxPackets + wStats.txPackets,
+                    mobilePackets = mStats.rxPackets + mStats.txPackets
+                )
+            }
         }
 
         // 4) تفاصيل كل تطبيق + حالة الواجهة/الخلفية والتجوال
@@ -765,29 +775,138 @@ object UsageStatsRepository {
     }
 
     @RequiresApi(Build.VERSION_CODES.M)
-    private fun resolveUidInfo(pm: PackageManager, uid: Int): Triple<String, String, Boolean> {
-        return when (uid) {
-            NetworkStats.Bucket.UID_TETHERING -> Triple("system", "نقطة الاتصال (Tethering)", true)
-            NetworkStats.Bucket.UID_REMOVED -> Triple("system", "تطبيقات محذوفة", true)
-            0, Process.SYSTEM_UID -> Triple("system", "نظام أندرويد (Android OS)", true)
-            else -> {
-                if (uid < 0) return Triple("system", "خدمات النظام", true)
-                val packages = runCatching { pm.getPackagesForUid(uid) }.getOrNull()
-                val pkg = packages?.firstOrNull()
-                if (pkg == null) {
-                    Triple("uid:$uid", "عملية النظام ($uid)", true)
-                } else {
-                    val appInfo = runCatching { pm.getApplicationInfo(pkg, 0) }.getOrNull()
-                    val label = if (appInfo != null) {
-                        runCatching { pm.getApplicationLabel(appInfo).toString() }.getOrDefault(pkg)
-                    } else {
-                        pkg
+    @Suppress("DEPRECATION")
+    private fun buildTimelineViaSingleQuery(
+        nsm: NetworkStatsManager,
+        startMs: Long,
+        endMs: Long,
+        windows: List<TimeWindow>,
+        wifiSummary: DeviceSummaryRaw,
+        mobileSummary: DeviceSummaryRaw
+    ): List<TimelineBucket> {
+        val n = windows.size
+        val wRx = LongArray(n); val wTx = LongArray(n); val wPkts = LongArray(n)
+        val mRx = LongArray(n); val mTx = LongArray(n); val mPkts = LongArray(n)
+
+        val wifiOk = accumulateAllDetailsIntoWindows(nsm, ConnectivityManager.TYPE_WIFI, startMs, endMs, windows, wRx, wTx, wPkts)
+        val mobOk = accumulateAllDetailsIntoWindows(nsm, ConnectivityManager.TYPE_MOBILE, startMs, endMs, windows, mRx, mTx, mPkts)
+
+        val wifiSumFromDetails = wRx.sum() + wTx.sum()
+        val mobSumFromDetails = mRx.sum() + mTx.sum()
+        val wifiTotalExpected = wifiSummary.rxBytes + wifiSummary.txBytes
+        val mobTotalExpected = mobileSummary.rxBytes + mobileSummary.txBytes
+
+        // احتياطي تلقائي في حال لم يُرجع queryDetails بيانات على جهاز معيّن رغم وجود استهلاك
+        if ((!wifiOk && wifiTotalExpected > 0L) || (wifiTotalExpected > 0L && wifiSumFromDetails == 0L)) {
+            for (i in windows.indices) {
+                val s = queryDeviceSummary(nsm, ConnectivityManager.TYPE_WIFI, windows[i].startMs, windows[i].endMs)
+                wRx[i] = s.rxBytes; wTx[i] = s.txBytes; wPkts[i] = s.rxPackets + s.txPackets
+            }
+        }
+        if ((!mobOk && mobTotalExpected > 0L) || (mobTotalExpected > 0L && mobSumFromDetails == 0L)) {
+            for (i in windows.indices) {
+                val s = queryDeviceSummary(nsm, ConnectivityManager.TYPE_MOBILE, windows[i].startMs, windows[i].endMs)
+                mRx[i] = s.rxBytes; mTx[i] = s.txBytes; mPkts[i] = s.rxPackets + s.txPackets
+            }
+        }
+
+        return windows.mapIndexed { idx, w ->
+            TimelineBucket(
+                startMs = w.startMs,
+                endMs = w.endMs,
+                shortLabel = w.shortLabel,
+                dateLabel = w.dateLabel,
+                timeLabel = w.timeLabel,
+                fullLabel = w.fullLabel,
+                wifiRx = wRx[idx],
+                wifiTx = wTx[idx],
+                mobileRx = mRx[idx],
+                mobileTx = mTx[idx],
+                wifiPackets = wPkts[idx],
+                mobilePackets = mPkts[idx]
+            )
+        }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.M)
+    private fun accumulateAllDetailsIntoWindows(
+        nsm: NetworkStatsManager,
+        networkType: Int,
+        startMs: Long,
+        endMs: Long,
+        windows: List<TimeWindow>,
+        rxOut: LongArray,
+        txOut: LongArray,
+        pktsOut: LongArray
+    ): Boolean {
+        fun execute(subscriberId: String?): Boolean {
+            val stats = nsm.queryDetails(networkType, subscriberId, startMs, endMs)
+            try {
+                val bucket = NetworkStats.Bucket()
+                while (stats.hasNextBucket()) {
+                    stats.getNextBucket(bucket)
+                    val rx = bucket.rxBytes.coerceAtLeast(0L)
+                    val tx = bucket.txBytes.coerceAtLeast(0L)
+                    if (rx == 0L && tx == 0L) continue
+                    val pkts = bucket.rxPackets.coerceAtLeast(0L) + bucket.txPackets.coerceAtLeast(0L)
+
+                    val bStart = bucket.startTimeStamp
+                    val bEnd = bucket.endTimeStamp.coerceAtLeast(bStart + 1L)
+                    val bDuration = (bEnd - bStart).toDouble()
+
+                    for (i in windows.indices) {
+                        val w = windows[i]
+                        if (w.endMs <= bStart || w.startMs >= bEnd) continue
+                        val overlapStart = maxOf(w.startMs, bStart)
+                        val overlapEnd = minOf(w.endMs, bEnd)
+                        val overlap = (overlapEnd - overlapStart).coerceAtLeast(0L)
+                        if (overlap <= 0L) continue
+                        val ratio = (overlap / bDuration).coerceIn(0.0, 1.0)
+                        rxOut[i] += (rx * ratio).toLong()
+                        txOut[i] += (tx * ratio).toLong()
+                        pktsOut[i] += (pkts * ratio).toLong()
                     }
-                    val isSystem = appInfo == null || (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0
-                    Triple(pkg, label, isSystem)
+                }
+            } finally {
+                stats.close()
+            }
+            return true
+        }
+        return runCatching { execute(null) }
+            .recoverCatching { execute("") }
+            .getOrDefault(false)
+    }
+
+    @RequiresApi(Build.VERSION_CODES.M)
+    private fun resolveUidInfo(pm: PackageManager, uid: Int): Triple<String, String, Boolean> {
+        uidInfoCache[uid]?.let { return it }
+        val resolved = when (uid) {
+            NetworkStats.Bucket.UID_TETHERING -> Triple("system", "نقطة الاتصال", true)
+            NetworkStats.Bucket.UID_REMOVED -> Triple("system", "تطبيقات محذوفة", true)
+            0, Process.SYSTEM_UID -> Triple("system", "نظام أندرويد", true)
+            else -> {
+                if (uid < 0) Triple("system", "خدمات النظام", true)
+                else {
+                    val packages = runCatching { pm.getPackagesForUid(uid) }.getOrNull()
+                    val pkg = packages?.firstOrNull()
+                    if (pkg == null) {
+                        Triple("uid:$uid", "عملية النظام ($uid)", true)
+                    } else {
+                        val appInfo = runCatching { pm.getApplicationInfo(pkg, 0) }.getOrNull()
+                        val label = if (appInfo != null) {
+                            runCatching { pm.getApplicationLabel(appInfo).toString() }.getOrDefault(pkg)
+                        } else {
+                            pkg
+                        }
+                        val isSystem = appInfo == null || (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0
+                        Triple(pkg, label, isSystem)
+                    }
                 }
             }
         }
+        if (uidInfoCache.size > 1024) uidInfoCache.clear()
+        uidInfoCache[uid] = resolved
+        return resolved
     }
 
     private fun buildTimeWindows(
@@ -798,8 +917,8 @@ object UsageStatsRepository {
         val hourFmt = SimpleDateFormat("HH:mm", Locale.US)
         val shortDayFmt = SimpleDateFormat("dd/MM", Locale.US)
         val dateOnlyFmt = SimpleDateFormat("dd/MM/yyyy", Locale.US)
-        val fullDayFmt = SimpleDateFormat("EEEE dd/MM/yyyy", Locale("ar"))
-        val shortDayArFmt = SimpleDateFormat("EEE dd/MM", Locale("ar"))
+        val fullDayNameFmt = SimpleDateFormat("EEEE", ArabicLocale.locale)
+        val shortDayNameFmt = SimpleDateFormat("EEE", ArabicLocale.locale)
 
         val windows = mutableListOf<TimeWindow>()
         val cal = Calendar.getInstance().apply { timeInMillis = startMs }
@@ -813,17 +932,19 @@ object UsageStatsRepository {
                     val wStart = maxOf(cal.timeInMillis, startMs)
                     cal.add(Calendar.HOUR_OF_DAY, 1)
                     val wEnd = minOf(cal.timeInMillis, endMs)
-                    val startStr = hourFmt.format(Date(wStart))
+                    val startDate = Date(wStart)
+                    val startStr = hourFmt.format(startDate)
                     val endStr = hourFmt.format(Date(wEnd))
-                    val dateStr = dateOnlyFmt.format(Date(wStart))
+                    val dateStr = dateOnlyFmt.format(startDate)
+                    val rangeStr = ArabicLocale.ltr("$startStr - $endStr")
                     windows.add(
                         TimeWindow(
                             startMs = wStart,
                             endMs = wEnd,
                             shortLabel = startStr,
-                            dateLabel = shortDayArFmt.format(Date(wStart)),
-                            timeLabel = "$startStr - $endStr",
-                            fullLabel = "$dateStr  •  $startStr - $endStr"
+                            dateLabel = "${shortDayNameFmt.format(startDate)} ${ArabicLocale.ltr(shortDayFmt.format(startDate))}",
+                            timeLabel = rangeStr,
+                            fullLabel = "${ArabicLocale.ltr(dateStr)}  •  $rangeStr"
                         )
                     )
                 }
@@ -837,14 +958,15 @@ object UsageStatsRepository {
                     val dayStart = Date(wStart)
                     val startTimeStr = hourFmt.format(dayStart)
                     val endTimeStr = hourFmt.format(Date((wEnd - 1000L).coerceAtLeast(wStart)))
+                    val fullDayText = "${fullDayNameFmt.format(dayStart)} ${ArabicLocale.ltr(dateOnlyFmt.format(dayStart))}"
                     windows.add(
                         TimeWindow(
                             startMs = wStart,
                             endMs = wEnd,
                             shortLabel = shortDayFmt.format(dayStart),
-                            dateLabel = fullDayFmt.format(dayStart),
-                            timeLabel = "$startTimeStr - $endTimeStr",
-                            fullLabel = fullDayFmt.format(dayStart)
+                            dateLabel = fullDayText,
+                            timeLabel = ArabicLocale.ltr("$startTimeStr - $endTimeStr"),
+                            fullLabel = fullDayText
                         )
                     )
                 }
@@ -864,9 +986,9 @@ object UsageStatsRepository {
                             startMs = wStart,
                             endMs = wEnd,
                             shortLabel = sShort,
-                            dateLabel = "$sShort ← $eShort",
+                            dateLabel = "${ArabicLocale.ltr(sShort)} ← ${ArabicLocale.ltr(eShort)}",
                             timeLabel = "أسبوع",
-                            fullLabel = "${dateOnlyFmt.format(startDate)} ← ${dateOnlyFmt.format(endDate)}"
+                            fullLabel = "${ArabicLocale.ltr(dateOnlyFmt.format(startDate))} ← ${ArabicLocale.ltr(dateOnlyFmt.format(endDate))}"
                         )
                     )
                 }

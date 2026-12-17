@@ -36,6 +36,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -49,6 +50,7 @@ import com.owntek.ownnet.ui.theme.ClassicCard
 import com.owntek.ownnet.ui.theme.ClassicIconBadge
 import com.owntek.ownnet.ui.theme.OwnNetColors
 import com.owntek.ownnet.ui.theme.ownNetSwitchColors
+import com.owntek.ownnet.util.ArabicLocale
 import java.util.Locale
 
 // ============ شاشة الإشعارات: مراقب سرعة الإنترنت وشريط الحالة واختصارات لوحة الإشعارات ============
@@ -151,7 +153,7 @@ fun NotificationsScreen(vm: SettingsViewModel = viewModel()) {
                             color = OwnNetColors.SilverMuted
                         )
                         Text(
-                            text = "↓ ${fmtBytes(displaySessionDown)}   •   ↑ ${fmtBytes(displaySessionUp)}",
+                            text = "${ArabicLocale.ltr("↓ ${fmtBytes(displaySessionDown)}")}   •   ${ArabicLocale.ltr("↑ ${fmtBytes(displaySessionUp)}")}",
                             style = MaterialTheme.typography.labelLarge,
                             fontWeight = FontWeight.SemiBold,
                             color = OwnNetColors.SilverBright
@@ -266,8 +268,8 @@ fun NotificationsScreen(vm: SettingsViewModel = viewModel()) {
                                 label = {
                                     Text(
                                         when (u) {
-                                            SpeedUnit.KB -> "KB/s"
-                                            SpeedUnit.MB -> "MB/s"
+                                            SpeedUnit.KB -> ArabicLocale.ltr("KB/s")
+                                            SpeedUnit.MB -> ArabicLocale.ltr("MB/s")
                                             SpeedUnit.AUTO -> "تلقائي"
                                         }
                                     )
@@ -361,7 +363,8 @@ fun NotificationsScreen(vm: SettingsViewModel = viewModel()) {
                             }
                         },
                         label = { Text("فترة التحديث (مللي ثانية)") },
-                        suffix = { Text("ms") },
+                        suffix = { Text("م.ث") },
+                        textStyle = LocalTextStyle.current.copy(textDirection = TextDirection.Ltr),
                         singleLine = true,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         modifier = Modifier.fillMaxWidth()
@@ -488,7 +491,7 @@ private fun SpeedMetricTile(
                 )
             }
             Text(
-                text = value,
+                text = ArabicLocale.ltr(value),
                 style = MaterialTheme.typography.titleLarge,
                 fontWeight = FontWeight.Bold,
                 maxLines = 1,

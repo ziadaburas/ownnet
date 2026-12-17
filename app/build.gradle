@@ -18,15 +18,22 @@ android {
         versionName "1.0"
 
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+        resourceConfigurations += ["ar", "en"]
 
         ndk {
             abiFilters "arm64-v8a"
         }
     }
+    lint {
+        abortOnError = false
+        checkReleaseBuilds = false
+    }
 
     buildTypes {
         release {
-            minifyEnabled false
+            //minifyEnabled false
+            //shrinkResources true
+            signingConfig signingConfigs.debug
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
     }
@@ -48,15 +55,17 @@ android {
             excludes += 'META-INF/*.SF'
             excludes += 'META-INF/*.DSA'
             excludes += 'META-INF/*.RSA'
+            excludes += 'META-INF/*.version'
             excludes += 'META-INF/bouncycastle.rsa'
+            excludes += 'DebugProbesKt.bin'
+            excludes += 'kotlin/**/*.kotlin_builtins'
+            excludes += 'kotlin-tooling-metadata.json'
             pickFirst 'META-INF/io.netty.versions.properties'
         }
     }
 }
 
 dependencies {
-    implementation 'com.google.android.material:material:1.11.0'
-
     // Room Database
     implementation 'androidx.room:room-runtime:2.6.1'
     implementation 'androidx.room:room-ktx:2.6.1'

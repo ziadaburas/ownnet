@@ -23,9 +23,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.owntek.ownnet.data.PriorityAppSort
@@ -34,6 +37,7 @@ import com.owntek.ownnet.ui.theme.BurgundyHeroCard
 import com.owntek.ownnet.ui.theme.ClassicIconBadge
 import com.owntek.ownnet.ui.theme.OwnNetColors
 import com.owntek.ownnet.ui.theme.ownNetSwitchColors
+import com.owntek.ownnet.util.ArabicLocale
 
 // ============ شاشة أولوية التطبيقات في طابور الشبكة (0 إلى 10) ============
 
@@ -142,6 +146,7 @@ fun PriorityScreen(vm: PriorityViewModel = viewModel()) {
             value = search,
             onValueChange = vm::setSearch,
             placeholder = { Text("ابحث بالاسم أو اسم الحزمة...") },
+            textStyle = LocalTextStyle.current.copy(textDirection = TextDirection.ContentOrRtl),
             leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
             trailingIcon = if (search.isNotEmpty()) {
                 {
@@ -242,7 +247,7 @@ fun PriorityScreen(vm: PriorityViewModel = viewModel()) {
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "المعروض: ${apps.size}  •  بأولوية > 0: $prioritizedCount",
+                text = "المعروض: ${apps.size}  •  ذات أولوية: $prioritizedCount",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -364,7 +369,7 @@ private fun PriorityAppRow(
                 }
             }
             Text(
-                text = app.packageName,
+                text = ArabicLocale.ltr(app.packageName),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
@@ -393,41 +398,43 @@ private fun PriorityAppRow(
                 else MaterialTheme.colorScheme.outlineVariant
             )
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.padding(horizontal = 2.dp, vertical = 2.dp)
-            ) {
-                IconButton(
-                    onClick = onDecrease,
-                    enabled = canDecrease,
-                    modifier = Modifier.size(34.dp)
+            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(horizontal = 2.dp, vertical = 2.dp)
                 ) {
-                    Icon(
-                        imageVector = Icons.Filled.Remove,
-                        contentDescription = "تقليل الأولوية",
-                        modifier = Modifier.size(18.dp)
-                    )
-                }
+                    IconButton(
+                        onClick = onDecrease,
+                        enabled = canDecrease,
+                        modifier = Modifier.size(34.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Remove,
+                            contentDescription = "تقليل الأولوية",
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
 
-                Text(
-                    text = "${app.priority}",
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.ExtraBold,
-                    color = if (app.priority > 0) accent else MaterialTheme.colorScheme.onSurfaceVariant,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier.width(28.dp)
-                )
-
-                IconButton(
-                    onClick = onIncrease,
-                    enabled = canIncrease,
-                    modifier = Modifier.size(34.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.Add,
-                        contentDescription = "زيادة الأولوية",
-                        modifier = Modifier.size(18.dp)
+                    Text(
+                        text = "${app.priority}",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = if (app.priority > 0) accent else MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.width(28.dp)
                     )
+
+                    IconButton(
+                        onClick = onIncrease,
+                        enabled = canIncrease,
+                        modifier = Modifier.size(34.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Add,
+                            contentDescription = "زيادة الأولوية",
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
                 }
             }
         }
@@ -442,8 +449,8 @@ private fun priorityColor(priority: Int): Color = when {
 }
 
 private fun priorityTierDescription(priority: Int): String = when {
-    priority >= 8 -> "أولوية قصوى (ألعاب وبث مباشر • WMM EF)"
-    priority >= 4 -> "أولوية عالية (تفاعلي • WMM Video)"
+    priority >= 8 -> "أولوية قصوى (ألعاب وبث مباشر)"
+    priority >= 4 -> "أولوية عالية (تطبيقات تفاعلية)"
     else -> "أولوية متقدمة"
 }
 

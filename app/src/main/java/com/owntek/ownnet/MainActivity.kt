@@ -1,11 +1,13 @@
 package com.owntek.ownnet
 
 import android.Manifest
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
+import android.view.View
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -14,8 +16,13 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.lifecycleScope
+import com.owntek.ownnet.ui.InstalledAppsStore
 import com.owntek.ownnet.ui.MainNav
 import com.owntek.ownnet.ui.theme.OwnNetTheme
+import com.owntek.ownnet.util.ArabicLocale
+import kotlinx.coroutines.launch
+import java.util.Locale
 
 class MainActivity : ComponentActivity() {
 
@@ -55,8 +62,14 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun attachBaseContext(newBase: Context) {
+        super.attachBaseContext(ArabicLocale.wrapContext(newBase))
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
+        Locale.setDefault(ArabicLocale.locale)
         super.onCreate(savedInstanceState)
+        window.decorView.layoutDirection = View.LAYOUT_DIRECTION_RTL
         handleLaunchIntent(intent)
         setContent {
             OwnNetTheme {
@@ -64,6 +77,13 @@ class MainActivity : ComponentActivity() {
                     MainNav()
                 }
             }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        lifecycleScope.launch {
+            InstalledAppsStore.refreshIfPackageCountChanged(application)
         }
     }
 

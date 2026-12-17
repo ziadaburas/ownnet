@@ -33,6 +33,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -45,6 +46,7 @@ import com.owntek.ownnet.ui.theme.ClassicCard
 import com.owntek.ownnet.ui.theme.ClassicIconBadge
 import com.owntek.ownnet.ui.theme.OwnNetColors
 import com.owntek.ownnet.ui.theme.ownNetSwitchColors
+import com.owntek.ownnet.util.ArabicLocale
 
 // ============ شاشة تحديد سرعة الإنترنت للتطبيقات (TCP / UDP / Sockets) ============
 
@@ -102,8 +104,8 @@ fun SpeedLimiterScreen(vm: SpeedLimiterViewModel = viewModel()) {
                         } else if (limitedCount == 0) {
                             "فعّلت القيد — اختر التطبيقات من القائمة بالأسفل"
                         } else {
-                            val dStr = if (downBytes > 0L) "↓ ${formatLimitRate(downBytes)}" else "↓ مفتوح"
-                            val uStr = if (upBytes > 0L) "↑ ${formatLimitRate(upBytes)}" else "↑ مفتوح"
+                            val dStr = if (downBytes > 0L) ArabicLocale.ltr("↓ ${formatLimitRate(downBytes)}") else "↓ مفتوح"
+                            val uStr = if (upBytes > 0L) ArabicLocale.ltr("↑ ${formatLimitRate(upBytes)}") else "↑ مفتوح"
                             "$limitedCount تطبيق مقيّد  •  $dStr  |  $uStr"
                         }
                         Text(
@@ -196,7 +198,7 @@ fun SpeedLimiterScreen(vm: SpeedLimiterViewModel = viewModel()) {
 
                         // حقل سرعة التحميل + وحدة القياس
                         SpeedLimitInputRow(
-                            label = "سرعة التحميل (Download)",
+                            label = "سرعة التحميل",
                             value = settings.downloadValue,
                             unit = settings.downloadUnit,
                             resolvedBytesPerSec = downBytes,
@@ -208,7 +210,7 @@ fun SpeedLimiterScreen(vm: SpeedLimiterViewModel = viewModel()) {
 
                         // حقل سرعة الرفع + وحدة القياس
                         SpeedLimitInputRow(
-                            label = "سرعة الرفع (Upload)",
+                            label = "سرعة الرفع",
                             value = settings.uploadValue,
                             unit = settings.uploadUnit,
                             resolvedBytesPerSec = upBytes,
@@ -234,7 +236,12 @@ fun SpeedLimiterScreen(vm: SpeedLimiterViewModel = viewModel()) {
                             items(presets, key = { it.first }) { (label, v, u) ->
                                 AssistChip(
                                     onClick = { vm.applyQuickPreset(v, u) },
-                                    label = { Text(label, style = MaterialTheme.typography.labelSmall) }
+                                    label = {
+                                        Text(
+                                            text = if (v.isEmpty()) label else ArabicLocale.ltr(label),
+                                            style = MaterialTheme.typography.labelSmall
+                                        )
+                                    }
                                 )
                             }
                         }
@@ -275,7 +282,7 @@ fun SpeedLimiterScreen(vm: SpeedLimiterViewModel = viewModel()) {
                         }
 
                         Text(
-                            text = "محرك TCP/UDP/Sockets ذكي: يطبّق التحكم التلقائي بنافذة TCP ويمنع تراكم حزم UDP للحفاظ على استقرار الألعاب والاتصالات الحية دون انقطاع.",
+                            text = "محرك TCP/UDP ذكي: يطبّق التحكم التلقائي بنافذة TCP ويمنع تراكم حزم UDP للحفاظ على استقرار الألعاب والاتصالات الحية دون انقطاع.",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -295,6 +302,7 @@ fun SpeedLimiterScreen(vm: SpeedLimiterViewModel = viewModel()) {
                         value = search,
                         onValueChange = vm::setSearch,
                         placeholder = { Text("ابحث عن تطبيق بالاسم أو الحزمة...") },
+                        textStyle = LocalTextStyle.current.copy(textDirection = TextDirection.ContentOrRtl),
                         leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
                         trailingIcon = if (search.isNotEmpty()) {
                             {
@@ -517,6 +525,7 @@ private fun SpeedLimitInputRow(
                 onValueChange = onValueChange,
                 label = { Text(label) },
                 placeholder = { Text("غير محدود") },
+                textStyle = LocalTextStyle.current.copy(textDirection = TextDirection.Ltr),
                 leadingIcon = {
                     Icon(icon, contentDescription = null, tint = accent, modifier = Modifier.size(18.dp))
                 },
@@ -551,7 +560,7 @@ private fun SpeedLimitInputRow(
                         horizontalArrangement = Arrangement.Center
                     ) {
                         Text(
-                            text = unit.shortLabel,
+                            text = ArabicLocale.ltr(unit.shortLabel),
                             style = MaterialTheme.typography.labelLarge,
                             fontWeight = FontWeight.Bold,
                             color = accent,
@@ -587,7 +596,7 @@ private fun SpeedLimitInputRow(
         }
 
         val hint = if (resolvedBytesPerSec > 0L) {
-            "الحد الفعلي: ${formatLimitRate(resolvedBytesPerSec)}"
+            "الحد الفعلي: ${ArabicLocale.ltr(formatLimitRate(resolvedBytesPerSec))}"
         } else {
             "غير محدود (السرعة الكاملة)"
         }
@@ -641,7 +650,7 @@ private fun LimiterAppRow(
                 }
             }
             Text(
-                text = app.packageName,
+                text = ArabicLocale.ltr(app.packageName),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,

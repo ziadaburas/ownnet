@@ -20,6 +20,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -56,15 +57,18 @@ class SpeedLimiterViewModel(app: Application) : AndroidViewModel(app) {
                     isLimited = item.packageName in limitedSet
                 )
             }
-        }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+        }.flowOn(Dispatchers.Default)
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val limitedCount: StateFlow<Int> =
         resolvedApps.map { list -> list.count { it.isLimited } }
-            .stateIn(viewModelScope, SharingStarted.Eagerly, 0)
+            .flowOn(Dispatchers.Default)
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), 0)
 
     val unlimitedCount: StateFlow<Int> =
         resolvedApps.map { list -> list.count { !it.isLimited } }
-            .stateIn(viewModelScope, SharingStarted.Eagerly, 0)
+            .flowOn(Dispatchers.Default)
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), 0)
 
     val visibleApps: StateFlow<List<LimiterAppItem>> =
         combine(resolvedApps, _search, settings) { all, query, cfg ->
@@ -90,7 +94,8 @@ class SpeedLimiterViewModel(app: Application) : AndroidViewModel(app) {
                     compareBy<LimiterAppItem> { it.isLimited }.thenBy { it.appName.lowercase() }
                 )
             }
-        }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+        }.flowOn(Dispatchers.Default)
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     init {
         viewModelScope.launch(Dispatchers.IO) {

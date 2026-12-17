@@ -35,6 +35,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -95,8 +96,11 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
         )
     }
     fun stopSpeedService() {
-        getApplication<Application>().stopService(
-            Intent(getApplication(), SpeedNotificationService::class.java))
+        val ctx = getApplication<Application>()
+        val stopIntent = Intent(ctx, SpeedNotificationService::class.java)
+            .setAction(SpeedNotificationService.ACTION_STOP)
+        runCatching { ctx.startService(stopIntent) }
+            .onFailure { ctx.stopService(Intent(ctx, SpeedNotificationService::class.java)) }
     }
 
     val vpnRunning: StateFlow<Boolean> = NetVpnService.isRunningFlow
@@ -138,13 +142,16 @@ object InstalledAppsStore {
     val apps: StateFlow<List<InstalledApp>> = _apps
 
     @Volatile private var loaded = false
+    @Volatile private var lastPkgCount = -1
 
     suspend fun ensureLoaded(app: Application, force: Boolean = false) {
         if (loaded && !force && _apps.value.isNotEmpty()) return
         withContext(Dispatchers.IO) {
             if (loaded && !force && _apps.value.isNotEmpty()) return@withContext
             val pm = app.packageManager
-            val list = pm.getInstalledPackages(0).mapNotNull { pi ->
+            val raw = pm.getInstalledPackages(0)
+            lastPkgCount = raw.size
+            val list = raw.mapNotNull { pi ->
                 val appInfo = pi.applicationInfo ?: return@mapNotNull null
                 InstalledApp(
                     uid = appInfo.uid,
@@ -155,6 +162,17 @@ object InstalledAppsStore {
             }.sortedBy { it.appName.lowercase() }
             _apps.value = list
             loaded = true
+        }
+    }
+
+    /** يعيد تحميل القائمة بهدوء في الخلفية فقط إذا تغيّر عدد الحزم المثبتة (تثبيت أو حذف تطبيق جديد). */
+    suspend fun refreshIfPackageCountChanged(app: Application) {
+        if (!loaded) return
+        withContext(Dispatchers.IO) {
+            val currentCount = runCatching { app.packageManager.getInstalledPackages(0).size }.getOrDefault(-1)
+            if (currentCount > 0 && currentCount != lastPkgCount) {
+                ensureLoaded(app, force = true)
+            }
         }
     }
 }
@@ -216,15 +234,18 @@ class AppsViewModel(app: Application) : AndroidViewModel(app) {
                     allowed = if (active == null) true else (ruleMap[item.uid] ?: false)
                 )
             }
-        }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+        }.flowOn(Dispatchers.Default)
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val allowedCount: StateFlow<Int> =
         resolvedApps.map { list -> list.count { it.allowed } }
-            .stateIn(viewModelScope, SharingStarted.Eagerly, 0)
+            .flowOn(Dispatchers.Default)
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), 0)
 
     val blockedCount: StateFlow<Int> =
         resolvedApps.map { list -> list.count { !it.allowed } }
-            .stateIn(viewModelScope, SharingStarted.Eagerly, 0)
+            .flowOn(Dispatchers.Default)
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), 0)
 
     val apps: StateFlow<List<AppInfo>> =
         combine(resolvedApps, _search, typeFilter, sort) { all, query, filter, sortMode ->
@@ -249,7 +270,8 @@ class AppsViewModel(app: Application) : AndroidViewModel(app) {
                     compareBy<AppInfo> { it.allowed }.thenBy { it.appName.lowercase() }
                 )
             }
-        }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+        }.flowOn(Dispatchers.Default)
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     init {
         refreshInstalledApps()
@@ -481,7 +503,8 @@ class ConnectionsViewModel(app: Application) : AndroidViewModel(app) {
                 ConnSort.APP_NAME -> list.sortedBy { it.appName.lowercase() }
                 ConnSort.SIZE -> list.sortedByDescending { it.bytesUp + it.bytesDown }
             }
-        }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+        }.flowOn(Dispatchers.Default)
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     init {
         viewModelScope.launch {

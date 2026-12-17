@@ -29,6 +29,7 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -40,6 +41,7 @@ import com.owntek.ownnet.ui.theme.BurgundyHeroCard
 import com.owntek.ownnet.ui.theme.ClassicIconBadge
 import com.owntek.ownnet.ui.theme.OwnNetColors
 import com.owntek.ownnet.ui.theme.ownNetSwitchColors
+import com.owntek.ownnet.util.ArabicLocale
 
 // ============ شاشة التطبيقات والبروفايلات (جدار الحماية) ============
 
@@ -297,6 +299,7 @@ fun AppsScreen(vm: AppsViewModel = viewModel()) {
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 8.dp, vertical = 4.dp),
+            textStyle = LocalTextStyle.current.copy(textDirection = TextDirection.ContentOrRtl),
             singleLine = true,
             placeholder = { Text("ابحث عن تطبيق...") },
             leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
@@ -429,7 +432,7 @@ fun AppsScreen(vm: AppsViewModel = viewModel()) {
                             },
                             supportingContent = {
                                 Text(
-                                    text = "${app.packageName}  •  ${if (app.isSystem) "نظام" else "مستخدم"}",
+                                    text = "${ArabicLocale.ltr(app.packageName)}  •  ${if (app.isSystem) "نظام" else "مستخدم"}",
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
@@ -546,6 +549,7 @@ private fun ProfileNameDialog(
                 OutlinedTextField(
                     value = name,
                     onValueChange = { name = it },
+                    textStyle = LocalTextStyle.current.copy(textDirection = TextDirection.ContentOrRtl),
                     singleLine = true,
                     isError = errorText != null,
                     placeholder = { Text("مثلاً: الألعاب أو العمل") },

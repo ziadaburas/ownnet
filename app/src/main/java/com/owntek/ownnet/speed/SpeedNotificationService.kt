@@ -13,6 +13,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.os.Build
 import android.os.IBinder
@@ -35,6 +36,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import java.util.Locale
 import kotlin.math.roundToLong
@@ -70,18 +72,40 @@ class SpeedNotificationService : Service() {
         val sessionUpBytes: StateFlow<Long> = _sessionUpBytes
     }
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private lateinit var settingsRepo: SettingsRepository
-    private var settings = Settings()
-    private var lastSources: Set<SpeedSource> = settings.speedSources
+    @Volatile private var settings = Settings()
+    @Volatile private var lastSources: Set<SpeedSource> = settings.speedSources
     private var lastRx = 0L
     private var lastTx = 0L
     private var lastTime = System.currentTimeMillis()
-    private var channelCreated = false
+    @Volatile private var channelCreated = false
     private var observingSettings = false
     private var loopJob: Job? = null
     private var stopJob: Job? = null
     @Volatile private var startingFromAction = false
+    private val drawLock = Any()
+    private val cachedArrowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        style = Paint.Style.FILL
+    }
+    private val cachedRowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        textAlign = Paint.Align.LEFT
+    }
+    private val cachedValuePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        typeface = Typeface.create("sans-serif-condensed", Typeface.BOLD)
+        textAlign = Paint.Align.CENTER
+    }
+    private val cachedUnitPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        typeface = Typeface.create("sans-serif-condensed", Typeface.BOLD)
+    }
+    private val cachedRect1 = Rect()
+    private val cachedRect2 = Rect()
+    private val cachedPath = Path()
 
     override fun onCreate() {
         super.onCreate()
@@ -89,9 +113,15 @@ class SpeedNotificationService : Service() {
         isRunning = true
         TileUpdater.requestSpeedTileUpdate(this)
 
-        resetBaseline(settings.speedSources)
+        // نبدأ خدمة المقدمة فوراً بدون أي I/O على الخيط الرئيسي ثم نحمّل الإعدادات والعدادات على خيط خلفي
         startForegroundCompat(buildNotification(0L, 0L))
-        loopJob = scope.launch { loop() }
+        loopJob = scope.launch {
+            runCatching { settingsRepo.settings.first() }.getOrNull()?.let { loaded ->
+                settings = if (startingFromAction) loaded.copy(showSpeedNotification = true) else loaded
+            }
+            resetBaseline(settings.speedSources)
+            loop()
+        }
     }
 
     private fun resetBaseline(sources: Set<SpeedSource>) {
@@ -130,12 +160,14 @@ class SpeedNotificationService : Service() {
                 settings = settings.copy(showSpeedNotification = true)
                 if (!isRunning) {
                     isRunning = true
-                    resetBaseline(settings.speedSources)
                     startForegroundCompat(buildNotification(0L, 0L))
                     TileUpdater.requestSpeedTileUpdate(this)
                 }
                 if (loopJob?.isActive != true) {
-                    loopJob = scope.launch { loop() }
+                    loopJob = scope.launch {
+                        resetBaseline(settings.speedSources)
+                        loop()
+                    }
                 }
                 scope.launch {
                     runCatching { settingsRepo.setShowSpeed(true) }
@@ -324,7 +356,6 @@ class SpeedNotificationService : Service() {
 
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle(title)
-            .setContentText(sourcesSummary(settings.speedSources))
             .setContentIntent(openAppIntent)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
@@ -350,42 +381,40 @@ class SpeedNotificationService : Service() {
      * - عند اختيار الاثنان بدون فصل: الإجمالي (تنزيل+رفع) بدون سهم.
      * - عند اختيار الاثنان مع تفعيل الفصل: سطر علوي للتنزيل (↓) وسطر سفلي للرفع (↑).
      */
-    private fun createSpeedStatusBitmap(down: Long, up: Long): Bitmap {
+    private fun createSpeedStatusBitmap(down: Long, up: Long): Bitmap = synchronized(drawLock) {
         val size = 96
         val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bmp)
-
-        val arrowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.WHITE
-            style = Paint.Style.FILL
-        }
+        val arrowPaint = cachedArrowPaint
 
         // وضع الفصل: يعرض التنزيل بالأعلى والرفع بالأسفل في نفس الأيقونة
         if (settings.mode == SpeedMode.BOTH && settings.splitStatusBarSpeed) {
             val downText = formatCompactSplit(down)
             val upText = formatCompactSplit(up)
-            val rowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.WHITE
-                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-                textAlign = Paint.Align.LEFT
-            }
+            val rowPaint = cachedRowPaint
 
-            // السطر العلوي: سهم تنزيل ↓ + قيمة التنزيل
-            drawVerticalArrow(canvas, cx = 11f, cy = 24f, height = 28f, down = true, paint = arrowPaint)
+            // السطر العلوي: سهم تنزيل ↓ + قيمة التنزيل (متوسط عمودياً بدقة)
+            val topCenterY = 26f
+            drawVerticalArrow(canvas, cx = 11f, cy = topCenterY, height = 26f, down = true, paint = arrowPaint)
             rowPaint.textSize = 36f
             while (rowPaint.measureText(downText) > size - 24f && rowPaint.textSize > 20f) {
                 rowPaint.textSize -= 2f
             }
-            val downBaseline = 24f - (rowPaint.descent() + rowPaint.ascent()) / 2f
+            val downBounds = cachedRect1
+            rowPaint.getTextBounds(downText, 0, downText.length, downBounds)
+            val downBaseline = topCenterY - downBounds.exactCenterY()
             canvas.drawText(downText, 22f, downBaseline, rowPaint)
 
-            // السطر السفلي: سهم رفع ↑ + قيمة الرفع
-            drawVerticalArrow(canvas, cx = 11f, cy = 72f, height = 28f, down = false, paint = arrowPaint)
+            // السطر السفلي: سهم رفع ↑ + قيمة الرفع (متوسط عمودياً بدقة)
+            val bottomCenterY = 70f
+            drawVerticalArrow(canvas, cx = 11f, cy = bottomCenterY, height = 26f, down = false, paint = arrowPaint)
             rowPaint.textSize = 36f
             while (rowPaint.measureText(upText) > size - 24f && rowPaint.textSize > 20f) {
                 rowPaint.textSize -= 2f
             }
-            val upBaseline = 72f - (rowPaint.descent() + rowPaint.ascent()) / 2f
+            val upBounds = cachedRect2
+            rowPaint.getTextBounds(upText, 0, upText.length, upBounds)
+            val upBaseline = bottomCenterY - upBounds.exactCenterY()
             canvas.drawText(upText, 22f, upBaseline, rowPaint)
 
             return bmp
@@ -398,60 +427,74 @@ class SpeedNotificationService : Service() {
             SpeedMode.BOTH -> down + up
         }
         val (valueText, unitText) = formatIconParts(iconSpeed)
-
-        val valuePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.WHITE
-            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-            textAlign = Paint.Align.CENTER
-            textSize = 58f
+        val digitCount = valueText.count { it.isDigit() }
+        val baseValueSize = when {
+            digitCount >= 4 -> 44f
+            digitCount >= 3 -> 52f
+            else -> 65f
         }
+
+        val valuePaint = cachedValuePaint.apply { textSize = baseValueSize }
         while (valuePaint.measureText(valueText) > size - 4f && valuePaint.textSize > 24f) {
             valuePaint.textSize -= 2f
         }
 
-        val centerX = size / 2f
-        val valueY = 54f
-        canvas.drawText(valueText, centerX, valueY, valuePaint)
+        val unitPaint = cachedUnitPaint.apply { textSize = 30f }
 
-        val unitPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.WHITE
-            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-            textSize = 30f
-        }
-
+        val arrowWidth = 16f
+        val arrowGap = 4f
         if (settings.mode == SpeedMode.BOTH) {
-            // الاثنان معاً بدون سهم
             unitPaint.textAlign = Paint.Align.CENTER
             while (unitPaint.measureText(unitText) > size - 4f && unitPaint.textSize > 16f) {
                 unitPaint.textSize -= 2f
             }
-            canvas.drawText(unitText, centerX, 88f, unitPaint)
         } else {
-            // تنزيل فقط أو رفع فقط: نرسم سهماً واضحاً بجانب الوحدة للتمييز
-            val arrowWidth = 18f
-            val gap = 4f
-            while (unitPaint.measureText(unitText) + arrowWidth + gap > size - 4f && unitPaint.textSize > 16f) {
+            unitPaint.textAlign = Paint.Align.LEFT
+            while (unitPaint.measureText(unitText) + arrowWidth + arrowGap > size - 4f && unitPaint.textSize > 16f) {
                 unitPaint.textSize -= 2f
             }
+        }
+
+        // حساب التوسيط العمودي الدقيق للرقم والوحدة معاً داخل مربع 96×96
+        val valueBounds = cachedRect1
+        valuePaint.getTextBounds(valueText, 0, valueText.length, valueBounds)
+        val unitBounds = cachedRect2
+        unitPaint.getTextBounds(unitText, 0, unitText.length, unitBounds)
+
+        val valueHeight = valueBounds.height().toFloat().coerceAtLeast(1f)
+        val unitHeight = unitBounds.height().toFloat().coerceAtLeast(1f)
+        val lineGap = 8f
+        val totalBlockHeight = valueHeight + lineGap + unitHeight
+        val blockTop = ((size - totalBlockHeight) / 2f).coerceAtLeast(2f)
+
+        val centerX = size / 2f
+        val valueBaseline = blockTop - valueBounds.top
+        canvas.drawText(valueText, centerX, valueBaseline, valuePaint)
+
+        val unitTop = blockTop + valueHeight + lineGap
+        val unitBaseline = unitTop - unitBounds.top
+
+        if (settings.mode == SpeedMode.BOTH) {
+            canvas.drawText(unitText, centerX, unitBaseline, unitPaint)
+        } else {
             val textWidth = unitPaint.measureText(unitText)
-            val totalWidth = arrowWidth + gap + textWidth
+            val totalWidth = arrowWidth + arrowGap + textWidth
             val startX = (size - totalWidth) / 2f
             val arrowCx = startX + arrowWidth / 2f
-            val arrowCy = 77f
+            val arrowCy = unitTop + unitHeight / 2f
 
             drawVerticalArrow(
                 canvas = canvas,
                 cx = arrowCx,
                 cy = arrowCy,
-                height = 24f,
+                height = unitHeight.coerceIn(18f, 24f),
                 down = settings.mode == SpeedMode.DOWNLOAD,
                 paint = arrowPaint
             )
-            unitPaint.textAlign = Paint.Align.LEFT
-            canvas.drawText(unitText, startX + arrowWidth + gap, 88f, unitPaint)
+            canvas.drawText(unitText, startX + arrowWidth + arrowGap, unitBaseline, unitPaint)
         }
 
-        return bmp
+        bmp
     }
 
     private fun drawVerticalArrow(
@@ -465,7 +508,8 @@ class SpeedNotificationService : Service() {
         val halfH = height / 2f
         val halfW = height * 0.36f
         val stemHalfW = height * 0.13f
-        val path = Path()
+        val path = cachedPath
+        path.reset()
         if (down) {
             val tipY = cy + halfH
             val headBaseY = cy + halfH * 0.05f

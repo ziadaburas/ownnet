@@ -26,8 +26,11 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -38,6 +41,7 @@ import com.owntek.ownnet.ui.theme.BurgundyHeroCard
 import com.owntek.ownnet.ui.theme.ClassicIconBadge
 import com.owntek.ownnet.ui.theme.ClassicStatusPill
 import com.owntek.ownnet.ui.theme.OwnNetColors
+import com.owntek.ownnet.util.ArabicLocale
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -97,7 +101,7 @@ fun ConnectionsScreen(vm: ConnectionsViewModel = viewModel()) {
                             color = OwnNetColors.SilverBright
                         )
                         Text(
-                            text = "↓ ${"%.2f".format(down / 1048576.0)} MB  •  ↑ ${"%.2f".format(up / 1048576.0)} MB  •  الاتصالات: ${display.size}",
+                            text = "${ArabicLocale.ltr("↓ ${fmtBytes(down)}")}  •  ${ArabicLocale.ltr("↑ ${fmtBytes(up)}")}  •  الاتصالات: ${display.size}",
                             style = MaterialTheme.typography.labelSmall,
                             color = OwnNetColors.SilverMetallic,
                             maxLines = 1,
@@ -357,14 +361,14 @@ fun ConnectionsScreen(vm: ConnectionsViewModel = viewModel()) {
                         },
                         headlineContent = {
                             Text(
-                                text = "${c.appName} → ${c.host}:${c.port}",
+                                text = "${c.appName} ← ${ArabicLocale.ltr("${c.host}:${c.port}")}",
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
                         },
                         supportingContent = {
                             Text(
-                                text = "${c.protocol}  •  ${stateLabel(c.state)}  •  ${fmtBytes(c.bytesUp + c.bytesDown)}",
+                                text = "${ArabicLocale.ltr(c.protocol)}  •  ${ArabicLocale.ltr(fmtBytes(c.bytesUp + c.bytesDown))}",
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
@@ -380,14 +384,14 @@ fun ConnectionsScreen(vm: ConnectionsViewModel = viewModel()) {
                     )
                     if (expandedKey == c.flowKey) {
                         Column(Modifier.padding(start = 24.dp, end = 16.dp, bottom = 12.dp)) {
-                            Text("التطبيق: ${c.appName} (${c.packageName})", style = MaterialTheme.typography.bodySmall)
-                            Text("المعرف: ${c.flowKey}", style = MaterialTheme.typography.bodySmall)
-                            Text("البروتوكول: ${c.protocol}", style = MaterialTheme.typography.bodySmall)
-                            Text("الوجهة: ${c.host}:${c.port}", style = MaterialTheme.typography.bodySmall)
-                            Text("رفع: ${fmtBytes(c.bytesUp)} — تنزيل: ${fmtBytes(c.bytesDown)} (يتحدث live)", style = MaterialTheme.typography.bodySmall)
-                            Text("البداية: ${timeFormatter.format(Date(c.startedAt))}", style = MaterialTheme.typography.bodySmall)
-                            Text("آخر نشاط: ${timeFormatter.format(Date(c.lastActiveAt))}", style = MaterialTheme.typography.bodySmall)
-                            c.error?.let { Text("خطأ: $it", color = Color.Red, style = MaterialTheme.typography.bodySmall) }
+                            Text("التطبيق: ${c.appName} (${ArabicLocale.ltr(c.packageName)})", style = MaterialTheme.typography.bodySmall)
+                            Text("المعرّف: ${ArabicLocale.ltr(c.flowKey)}", style = MaterialTheme.typography.bodySmall)
+                            Text("البروتوكول: ${ArabicLocale.ltr(c.protocol)}", style = MaterialTheme.typography.bodySmall)
+                            Text("الوجهة: ${ArabicLocale.ltr("${c.host}:${c.port}")}", style = MaterialTheme.typography.bodySmall)
+                            Text("رفع: ${ArabicLocale.ltr(fmtBytes(c.bytesUp))} — تنزيل: ${ArabicLocale.ltr(fmtBytes(c.bytesDown))} (تحديث مباشر)", style = MaterialTheme.typography.bodySmall)
+                            Text("البداية: ${ArabicLocale.ltr(timeFormatter.format(Date(c.startedAt)))}", style = MaterialTheme.typography.bodySmall)
+                            Text("آخر نشاط: ${ArabicLocale.ltr(timeFormatter.format(Date(c.lastActiveAt)))}", style = MaterialTheme.typography.bodySmall)
+                            c.error?.let { Text("خطأ: ${ArabicLocale.formatConnectionError(it)}", color = Color.Red, style = MaterialTheme.typography.bodySmall) }
                         }
                     }
                     HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant)
@@ -528,6 +532,7 @@ private fun ConnectionProfileEditorDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
+        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
         Surface(
             modifier = Modifier
                 .fillMaxWidth(0.94f)
@@ -561,6 +566,7 @@ private fun ConnectionProfileEditorDialog(
                     onValueChange = { name = it },
                     label = { Text("اسم البروفايل") },
                     placeholder = { Text("مثلاً: تطبيقات التواصل") },
+                    textStyle = LocalTextStyle.current.copy(textDirection = TextDirection.ContentOrRtl),
                     singleLine = true,
                     isError = nameError != null,
                     supportingText = nameError?.let { err -> { Text(err) } },
@@ -574,6 +580,7 @@ private fun ConnectionProfileEditorDialog(
                     value = search,
                     onValueChange = { search = it },
                     placeholder = { Text("ابحث بالاسم أو الحزمة...") },
+                    textStyle = LocalTextStyle.current.copy(textDirection = TextDirection.ContentOrRtl),
                     leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
                     trailingIcon = if (search.isNotEmpty()) {
                         {
@@ -700,7 +707,7 @@ private fun ConnectionProfileEditorDialog(
                                         overflow = TextOverflow.Ellipsis
                                     )
                                     Text(
-                                        text = app.packageName,
+                                        text = ArabicLocale.ltr(app.packageName),
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         maxLines = 1,
@@ -751,6 +758,7 @@ private fun ConnectionProfileEditorDialog(
                 }
             }
         }
+        }
     }
 }
 
@@ -768,8 +776,12 @@ private fun stateColor(s: String) = when (s) {
     "ACTIVE" -> 0xFF4CAF7D.toInt(); "FINISHED" -> 0xFF9198A6.toInt(); else -> 0xFFE25565.toInt()
 }
 
-fun fmtBytes(b: Long): String = when {
-    b >= 1048576 -> "%.2f MB".format(b / 1048576.0)
-    b >= 1024 -> "%.1f KB".format(b / 1024.0)
-    else -> "$b B"
+fun fmtBytes(b: Long): String {
+    val v = b.coerceAtLeast(0L)
+    return when {
+        v >= 1_073_741_824L -> String.format(Locale.US, "%.2f GB", v / 1_073_741_824.0)
+        v >= 1_048_576L -> String.format(Locale.US, "%.2f MB", v / 1_048_576.0)
+        v >= 1024L -> String.format(Locale.US, "%.1f KB", v / 1024.0)
+        else -> "$v B"
+    }
 }

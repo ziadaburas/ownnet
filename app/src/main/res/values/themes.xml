@@ -1,5 +1,6 @@
 <resources xmlns:tools="http://schemas.android.com/tools">
     <style name="Theme.OwnNet" parent="android:Theme.Material.NoActionBar">
+        <item name="android:layoutDirection">rtl</item>
         <item name="android:windowBackground">#111216</item>
         <item name="android:statusBarColor">#420B16</item>
         <item name="android:navigationBarColor">#181A20</item>

@@ -1,18 +1,22 @@
 package com.owntek.ownnet.vpn
 
 import android.content.Context
-import android.net.ConnectivityManager
 import com.owntek.ownnet.data.AppDatabase
 import com.owntek.ownnet.data.ConnectionEntity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
-/** حالة اتصال حية — نفس بيانات Room لكن يمكن تحديثها بكثافة دون كتابة للقرص كل بايت. */
+/** لقطة غير قابلة للتعديل لحالة اتصال حي لعرضها في الواجهة بكفاءة عالية. */
 data class LiveConnection(
     val flowKey: String,
     val uid: Int,
@@ -22,15 +26,58 @@ data class LiveConnection(
     val host: String,
     val port: Int,
     val startedAt: Long,
-    var lastActiveAt: Long,
-    var bytesUp: Long,
-    var bytesDown: Long,
-    var state: String,      // ACTIVE / FINISHED / ERROR
-    var error: String? = null
+    val lastActiveAt: Long,
+    val bytesUp: Long,
+    val bytesDown: Long,
+    val state: String,      // ACTIVE / FINISHED / ERROR
+    val error: String? = null
 )
 
-/** مركز الحالة المشترك بين خدمة الـ VPN والواجهة. */
+/**
+ * مركز الحالة المشترك بين خدمة VPN والواجهة بأداء فائق (Lock-Free Hot Path):
+ * - تحديث العدادات على كل حزمة يتم عبر AtomicLong بدون أقفال عالمية وبدون نسخ الخريطة.
+ * - يتم نشر لقطة مجمّعة للواجهة كل 350ms فقط عند وجود تغييرات فعلية (يخفّض استهلاك CPU والـ GC جذرياً).
+ * - الحفظ في قاعدة البيانات يتم بمعاملة واحدة مجمّعة (Batch Transaction) فقط للاتصالات المتغيرة وأثناء عمل VPN فقط.
+ */
 object TrafficHub {
+
+    private const val MAX_LIVE_ENTRIES = 300
+    private const val UI_PUBLISH_INTERVAL_MS = 350L
+    private const val DB_PERSIST_INTERVAL_MS = 15_000L
+
+    private class MutableEntry(
+        val flowKey: String,
+        val uid: Int,
+        val packageName: String,
+        val appName: String,
+        val protocol: String,
+        val host: String,
+        val port: Int,
+        val startedAt: Long
+    ) {
+        val lastActiveAt = AtomicLong(startedAt)
+        val bytesUp = AtomicLong(0L)
+        val bytesDown = AtomicLong(0L)
+        @Volatile var state: String = "ACTIVE"
+        @Volatile var error: String? = null
+        val dbDirty = AtomicBoolean(true)
+
+        fun toSnapshot(): LiveConnection = LiveConnection(
+            flowKey = flowKey,
+            uid = uid,
+            packageName = packageName,
+            appName = appName,
+            protocol = protocol,
+            host = host,
+            port = port,
+            startedAt = startedAt,
+            lastActiveAt = lastActiveAt.get(),
+            bytesUp = bytesUp.get(),
+            bytesDown = bytesDown.get(),
+            state = state,
+            error = error
+        )
+    }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -39,92 +86,161 @@ object TrafficHub {
 
     private val _totalDown = MutableStateFlow(0L)
     val totalDown: StateFlow<Long> = _totalDown
+
     private val _totalUp = MutableStateFlow(0L)
     val totalUp: StateFlow<Long> = _totalUp
 
-    // عدادات دلتا لسرعة اللحظية (TrafficStats بديل)
-    @Volatile var lastDownSnapshot: Long = 0
-    @Volatile var lastUpSnapshot: Long = 0
+    private val totalDownAtomic = AtomicLong(0L)
+    private val totalUpAtomic = AtomicLong(0L)
 
-    // منع إنذار الكتابة المتكرر: حفظ دوري للاتصالات في Room
-    private val db by lazy { AppDatabase.get(appCtx) }
-    private lateinit var appCtx: Context
-    @Volatile private var initialized = false
+    private val entries = ConcurrentHashMap<String, MutableEntry>()
+    private val uiDirty = AtomicBoolean(false)
+    private val pruneLock = Any()
+
+    @Volatile private var appCtx: Context? = null
+    @Volatile private var publishJob: Job? = null
+    @Volatile private var persistJob: Job? = null
 
     fun init(ctx: Context) {
         appCtx = ctx.applicationContext
-        if (initialized) return
-        initialized = true
-        scope.launch {
-            while (true) {
-                kotlinx.coroutines.delay(3000)
-                persistNow()
+        startBackgroundWorkers()
+    }
+
+    /** يُشغّل مهام النشر المجمّع والحفظ الدوري فقط أثناء نشاط خدمة VPN. */
+    fun onVpnStarted(ctx: Context) {
+        appCtx = ctx.applicationContext
+        startBackgroundWorkers()
+    }
+
+    /** يوقف الحلقات الدورية فور إيقاف VPN مع حفظ أخير ونشر آخر حالة للواجهة. */
+    fun onVpnStopped() {
+        publishSnapshotNow()
+        persistNow(prune = true)
+        publishJob?.cancel()
+        publishJob = null
+        persistJob?.cancel()
+        persistJob = null
+    }
+
+    private fun startBackgroundWorkers() {
+        if (publishJob?.isActive != true) {
+            publishJob = scope.launch {
+                while (isActive) {
+                    delay(UI_PUBLISH_INTERVAL_MS)
+                    if (uiDirty.compareAndSet(true, false)) {
+                        publishSnapshotNow()
+                    }
+                    if (!NetVpnService.isRunning && !uiDirty.get()) {
+                        break
+                    }
+                }
+            }
+        }
+        if (persistJob?.isActive != true) {
+            persistJob = scope.launch {
+                while (isActive) {
+                    delay(DB_PERSIST_INTERVAL_MS)
+                    if (!NetVpnService.isRunning) {
+                        persistDirtyBatch(prune = true)
+                        break
+                    }
+                    persistDirtyBatch(prune = false)
+                }
             }
         }
     }
 
-    private val mapLock = Any()
-    private val connectionsMap = LinkedHashMap<String, LiveConnection>()
-
-    private fun publishSnapshotLocked() {
-        while (connectionsMap.size > 300) {
-            val oldestInactive = connectionsMap.entries.firstOrNull { it.value.state != "ACTIVE" }?.key
-                ?: connectionsMap.keys.first()
-            connectionsMap.remove(oldestInactive)
-        }
-        _live.value = connectionsMap.toMap()
-    }
+    fun isConnectionActive(flowKey: String): Boolean = entries[flowKey]?.state == "ACTIVE"
 
     fun startConnection(
-        flowKey: String, uid: Int, packageName: String, appName: String,
-        protocol: String, host: String, port: Int, now: Long
+        flowKey: String,
+        uid: Int,
+        packageName: String,
+        appName: String,
+        protocol: String,
+        host: String,
+        port: Int,
+        now: Long
     ) {
-        synchronized(mapLock) {
-            connectionsMap[flowKey] = LiveConnection(
-                flowKey, uid, packageName, appName, protocol, host, port, now, now, 0, 0, "ACTIVE", null
-            )
-            publishSnapshotLocked()
+        val entry = MutableEntry(flowKey, uid, packageName, appName, protocol, host, port, now)
+        entries[flowKey] = entry
+        if (entries.size > MAX_LIVE_ENTRIES) {
+            trimEntries()
         }
+        uiDirty.set(true)
     }
 
+    /** المسار الساخن — خالٍ تماماً من الأقفال والتخصيصات (Zero-Lock, Zero-Allocation). */
     fun updateBytes(flowKey: String, up: Long, down: Long) {
-        synchronized(mapLock) {
-            val c = connectionsMap[flowKey] ?: return
-            connectionsMap[flowKey] = c.copy(
-                bytesUp = c.bytesUp + up,
-                bytesDown = c.bytesDown + down,
-                lastActiveAt = System.currentTimeMillis()
-            )
-            _totalUp.value += up
-            _totalDown.value += down
-            publishSnapshotLocked()
+        if (up > 0L) totalUpAtomic.addAndGet(up)
+        if (down > 0L) totalDownAtomic.addAndGet(down)
+        val e = entries[flowKey]
+        if (e != null) {
+            if (up > 0L) e.bytesUp.addAndGet(up)
+            if (down > 0L) e.bytesDown.addAndGet(down)
+            e.lastActiveAt.set(System.currentTimeMillis())
+            e.dbDirty.set(true)
         }
+        uiDirty.set(true)
     }
 
     fun finishConnection(flowKey: String, error: String? = null) {
-        val entity: ConnectionEntity
-        synchronized(mapLock) {
-            val c = connectionsMap[flowKey] ?: return
-            val updated = c.copy(
-                state = if (error == null) "FINISHED" else "ERROR",
-                error = error,
-                lastActiveAt = System.currentTimeMillis()
-            )
-            connectionsMap[flowKey] = updated
-            publishSnapshotLocked()
-            entity = updated.toEntity()
-        }
-        if (::appCtx.isInitialized) {
-            scope.launch { db.connectionDao().upsert(entity) }
+        val e = entries[flowKey] ?: return
+        e.state = if (error == null) "FINISHED" else "ERROR"
+        e.error = error
+        e.lastActiveAt.set(System.currentTimeMillis())
+        e.dbDirty.set(true)
+        uiDirty.set(true)
+    }
+
+    private fun trimEntries() {
+        synchronized(pruneLock) {
+            if (entries.size <= MAX_LIVE_ENTRIES) return
+            val excess = entries.size - MAX_LIVE_ENTRIES
+            val toRemove = entries.values
+                .sortedWith(compareBy<MutableEntry> { it.state == "ACTIVE" }.thenBy { it.lastActiveAt.get() })
+                .take(excess)
+            for (item in toRemove) {
+                entries.remove(item.flowKey, item)
+            }
         }
     }
 
-    /** حفظ الاتصالات النشطة حاليا في قاعدة البيانات (snapshot). */
-    fun persistNow() {
-        if (!::appCtx.isInitialized) return
-        val list = _live.value.values.map { it.toEntity() }
-        if (list.isEmpty()) return
-        scope.launch { list.forEach { db.connectionDao().upsert(it) } }
+    private fun publishSnapshotNow() {
+        _totalUp.value = totalUpAtomic.get()
+        _totalDown.value = totalDownAtomic.get()
+        val snap = LinkedHashMap<String, LiveConnection>(entries.size)
+        for ((k, v) in entries) {
+            snap[k] = v.toSnapshot()
+        }
+        _live.value = snap
+    }
+
+    /** حفظ مجمّع فوري للاتصالات المتغيرة فقط في معاملة SQLite واحدة. */
+    fun persistNow(prune: Boolean = false) {
+        scope.launch {
+            persistDirtyBatch(prune = prune)
+        }
+    }
+
+    private suspend fun persistDirtyBatch(prune: Boolean) {
+        val ctx = appCtx ?: return
+        val batch = ArrayList<ConnectionEntity>()
+        for (e in entries.values) {
+            if (e.dbDirty.compareAndSet(true, false)) {
+                batch.add(e.toSnapshot().toEntity())
+            }
+        }
+        if (batch.isEmpty() && !prune) return
+        runCatching {
+            val dao = AppDatabase.get(ctx).connectionDao()
+            if (batch.isNotEmpty()) {
+                dao.upsertAll(batch)
+            }
+            if (prune) {
+                dao.pruneOld(keep = 500)
+            }
+        }
     }
 
     private fun LiveConnection.toEntity() = ConnectionEntity(

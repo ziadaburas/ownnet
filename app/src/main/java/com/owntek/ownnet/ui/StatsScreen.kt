@@ -56,11 +56,14 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -78,6 +81,7 @@ import com.owntek.ownnet.data.UsageStatsRepository
 import com.owntek.ownnet.ui.theme.BurgundyHeroCard
 import com.owntek.ownnet.ui.theme.ClassicCard
 import com.owntek.ownnet.ui.theme.OwnNetColors
+import com.owntek.ownnet.util.ArabicLocale
 import java.text.NumberFormat
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -444,16 +448,18 @@ fun StatsScreen(vm: StatsViewModel = viewModel()) {
     // نافذة تفاصيل فترة زمنية محددة (ساعة أو يوم)
     inspectedBucket?.let { bucket ->
         ModalBottomSheet(onDismissRequest = vm::dismissBucketSheet) {
-            BucketDetailSheetContent(
-                bucket = bucket,
-                apps = inspectedBucketApps,
-                isLoading = isLoadingBucketApps,
-                filter = networkFilter,
-                onSelectApp = { app ->
-                    vm.dismissBucketSheet()
-                    vm.inspectApp(app)
-                }
-            )
+            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                BucketDetailSheetContent(
+                    bucket = bucket,
+                    apps = inspectedBucketApps,
+                    isLoading = isLoadingBucketApps,
+                    filter = networkFilter,
+                    onSelectApp = { app ->
+                        vm.dismissBucketSheet()
+                        vm.inspectApp(app)
+                    }
+                )
+            }
         }
     }
 
@@ -462,13 +468,15 @@ fun StatsScreen(vm: StatsViewModel = viewModel()) {
         val rep = report
         if (rep != null) {
             ModalBottomSheet(onDismissRequest = vm::dismissAppSheet) {
-                AppDetailSheetContent(
-                    app = app,
-                    report = rep,
-                    timeline = inspectedAppTimeline,
-                    isLoadingTimeline = isLoadingAppTimeline,
-                    filter = networkFilter
-                )
+                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                    AppDetailSheetContent(
+                        app = app,
+                        report = rep,
+                        timeline = inspectedAppTimeline,
+                        isLoadingTimeline = isLoadingAppTimeline,
+                        filter = networkFilter
+                    )
+                }
             }
         }
     }
@@ -589,7 +597,7 @@ private fun UnsupportedDeviceView() {
                 modifier = Modifier.size(48.dp)
             )
             Text(
-                text = "إحصائيات الشبكة من النظام تتطلب أندرويد 6.0 (API 23) أو أحدث.",
+                text = "إحصائيات الشبكة من النظام تتطلب أندرويد 6.0 أو أحدث.",
                 style = MaterialTheme.typography.bodyLarge,
                 textAlign = TextAlign.Center
             )
@@ -745,7 +753,7 @@ private fun OverviewTabContent(
         item {
             val updatedFmt = remember { SimpleDateFormat("dd/MM/yyyy HH:mm:ss", Locale.US) }
             Text(
-                text = "آخر قراءة من النظام: ${updatedFmt.format(Date(report.queriedAtMs))}",
+                text = "آخر قراءة من النظام: ${ArabicLocale.ltr(updatedFmt.format(Date(report.queriedAtMs)))}",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center,
@@ -803,12 +811,7 @@ private fun HeroUsageCard(report: UsageReport, filter: StatsNetworkFilter) {
                             )
                             Spacer(Modifier.width(4.dp))
                             Text(
-                                text = String.format(
-                                    Locale.US,
-                                    "%s%.1f%% عن السابقة",
-                                    if (isUp) "+" else "-",
-                                    abs(deltaPct)
-                                ),
+                                text = "${ArabicLocale.ltr(String.format(Locale.US, "%s%.1f%%", if (isUp) "+" else "-", abs(deltaPct)))} عن السابقة",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = trendColor,
                                 fontWeight = FontWeight.SemiBold
@@ -820,7 +823,7 @@ private fun HeroUsageCard(report: UsageReport, filter: StatsNetworkFilter) {
 
             // الرقم الرئيسي الكبير
             Text(
-                text = formatDataSize(total),
+                text = ArabicLocale.ltr(formatDataSize(total)),
                 style = MaterialTheme.typography.headlineLarge,
                 fontWeight = FontWeight.ExtraBold,
                 color = when (filter) {
@@ -845,7 +848,7 @@ private fun HeroUsageCard(report: UsageReport, filter: StatsNetworkFilter) {
                         )
                         Spacer(Modifier.width(4.dp))
                         Text(
-                            text = "تنزيل: ${formatDataSize(rx)}",
+                            text = "تنزيل: ${ArabicLocale.ltr(formatDataSize(rx))}",
                             style = MaterialTheme.typography.bodySmall,
                             fontWeight = FontWeight.SemiBold,
                             color = ColorRx
@@ -860,7 +863,7 @@ private fun HeroUsageCard(report: UsageReport, filter: StatsNetworkFilter) {
                         )
                         Spacer(Modifier.width(4.dp))
                         Text(
-                            text = "رفع: ${formatDataSize(tx)}",
+                            text = "رفع: ${ArabicLocale.ltr(formatDataSize(tx))}",
                             style = MaterialTheme.typography.bodySmall,
                             fontWeight = FontWeight.SemiBold,
                             color = ColorTx
@@ -917,7 +920,7 @@ private fun HeroUsageCard(report: UsageReport, filter: StatsNetworkFilter) {
                         tx = report.mobile.txBytes,
                         percent = if (grand > 0L) (mobileShare * 100f) else 0f,
                         extraNote = if (report.mobile.roamingBytes > 0L) {
-                            "تجوال: ${formatDataSize(report.mobile.roamingBytes)}"
+                            "تجوال: ${ArabicLocale.ltr(formatDataSize(report.mobile.roamingBytes))}"
                         } else null
                     )
                 }
@@ -940,7 +943,7 @@ private fun HeroUsageCard(report: UsageReport, filter: StatsNetworkFilter) {
                         )
                         Spacer(Modifier.width(6.dp))
                         Text(
-                            text = "بيانات التجوال (Roaming): ${formatDataSize(report.mobile.roamingBytes)}",
+                            text = "بيانات التجوال: ${ArabicLocale.ltr(formatDataSize(report.mobile.roamingBytes))}",
                             style = MaterialTheme.typography.bodySmall,
                             fontWeight = FontWeight.Medium,
                             color = ColorMobile
@@ -990,21 +993,21 @@ private fun NetworkBreakdownCard(
                     )
                 }
                 Text(
-                    text = String.format(Locale.US, "%.0f%%", percent),
+                    text = ArabicLocale.ltr(String.format(Locale.US, "%.0f%%", percent)),
                     style = MaterialTheme.typography.labelSmall,
                     color = accent,
                     fontWeight = FontWeight.Bold
                 )
             }
             Text(
-                text = formatDataSize(total),
+                text = ArabicLocale.ltr(formatDataSize(total)),
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.ExtraBold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
             Text(
-                text = "↓ ${formatDataSizeCompact(rx)}  •  ↑ ${formatDataSizeCompact(tx)}",
+                text = "${ArabicLocale.ltr("↓ ${formatDataSizeCompact(rx)}")}  •  ${ArabicLocale.ltr("↑ ${formatDataSizeCompact(tx)}")}",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
@@ -1151,7 +1154,7 @@ private fun InteractiveTimelineChartCard(
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Text(
-                                    text = formatDataSize(chosen.totalFor(filter)),
+                                    text = ArabicLocale.ltr(formatDataSize(chosen.totalFor(filter))),
                                     style = MaterialTheme.typography.titleSmall,
                                     fontWeight = FontWeight.ExtraBold,
                                     color = MaterialTheme.colorScheme.primary
@@ -1163,14 +1166,14 @@ private fun InteractiveTimelineChartCard(
                             ) {
                                 if (filter != StatsNetworkFilter.MOBILE) {
                                     Text(
-                                        text = "واي فاي: ${formatDataSizeCompact(chosen.wifiTotal)} (↓${formatDataSizeCompact(chosen.wifiRx)} ↑${formatDataSizeCompact(chosen.wifiTx)})",
+                                        text = "واي فاي: ${ArabicLocale.ltr(formatDataSizeCompact(chosen.wifiTotal))} (${ArabicLocale.ltr("↓${formatDataSizeCompact(chosen.wifiRx)}")} ${ArabicLocale.ltr("↑${formatDataSizeCompact(chosen.wifiTx)}")})",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = ColorWifi
                                     )
                                 }
                                 if (filter != StatsNetworkFilter.WIFI) {
                                     Text(
-                                        text = "بيانات: ${formatDataSizeCompact(chosen.mobileTotal)} (↓${formatDataSizeCompact(chosen.mobileRx)} ↑${formatDataSizeCompact(chosen.mobileTx)})",
+                                        text = "بيانات: ${ArabicLocale.ltr(formatDataSizeCompact(chosen.mobileTotal))} (${ArabicLocale.ltr("↓${formatDataSizeCompact(chosen.mobileRx)}")} ${ArabicLocale.ltr("↑${formatDataSizeCompact(chosen.mobileTx)}")})",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = ColorMobile
                                     )
@@ -1398,10 +1401,15 @@ private fun InsightsGridSection(report: UsageReport, filter: StatsNetworkFilter)
     val avg = report.averageActiveSlotFor(filter)
     val activeCount = report.activeBucketsCountFor(filter)
     val totalSlots = report.timeline.size
-    val slotUnit = when (report.granularity) {
-        TimelineGranularity.HOURLY -> "ساعة"
-        TimelineGranularity.DAILY -> "يوم"
-        TimelineGranularity.WEEKLY -> "أسبوع"
+    val avgTitle = when (report.granularity) {
+        TimelineGranularity.HOURLY -> "متوسط الساعة النشطة"
+        TimelineGranularity.DAILY -> "متوسط اليوم النشط"
+        TimelineGranularity.WEEKLY -> "متوسط الأسبوع النشط"
+    }
+    val activeSlotSubtitle = when (report.granularity) {
+        TimelineGranularity.HOURLY -> "$activeCount من $totalSlots ساعة نشطة"
+        TimelineGranularity.DAILY -> "$activeCount من $totalSlots يوم نشط"
+        TimelineGranularity.WEEKLY -> "$activeCount من $totalSlots أسبوع نشط"
     }
 
     val fg = report.fgFor(filter)
@@ -1423,16 +1431,16 @@ private fun InsightsGridSection(report: UsageReport, filter: StatsNetworkFilter)
                 icon = Icons.Filled.TrendingUp,
                 accent = ColorMobile,
                 title = "وقت الذروة",
-                value = peak?.let { formatDataSize(it.totalFor(filter)) } ?: "0 B",
-                subtitle = peak?.let { "${it.dateLabel} • ${it.shortLabel}" } ?: "لا يوجد نشاط"
+                value = peak?.let { ArabicLocale.ltr(formatDataSize(it.totalFor(filter))) } ?: ArabicLocale.ltr("0 B"),
+                subtitle = peak?.let { "${it.dateLabel} • ${ArabicLocale.ltr(it.shortLabel)}" } ?: "لا يوجد نشاط"
             )
             InsightMetricCard(
                 modifier = Modifier.weight(1f),
                 icon = Icons.Filled.Speed,
                 accent = ColorWifi,
-                title = "متوسط ال$slotUnit النشط",
-                value = formatDataSize(avg),
-                subtitle = "$activeCount من $totalSlots $slotUnit نشط"
+                title = avgTitle,
+                value = ArabicLocale.ltr(formatDataSize(avg)),
+                subtitle = activeSlotSubtitle
             )
         }
 
@@ -1470,26 +1478,26 @@ private fun InsightsGridSection(report: UsageReport, filter: StatsNetworkFilter)
                 ) {
                     Column {
                         Text(
-                            text = "في الواجهة (${String.format(Locale.US, "%.0f%%", fgPct)})",
+                            text = "في الواجهة (${ArabicLocale.ltr(String.format(Locale.US, "%.0f%%", fgPct))})",
                             style = MaterialTheme.typography.labelSmall,
                             color = ColorFg,
                             fontWeight = FontWeight.SemiBold
                         )
                         Text(
-                            text = formatDataSize(fg),
+                            text = ArabicLocale.ltr(formatDataSize(fg)),
                             style = MaterialTheme.typography.bodyMedium,
                             fontWeight = FontWeight.Bold
                         )
                     }
                     Column(horizontalAlignment = Alignment.End) {
                         Text(
-                            text = "في الخلفية (${String.format(Locale.US, "%.0f%%", bgPct)})",
+                            text = "في الخلفية (${ArabicLocale.ltr(String.format(Locale.US, "%.0f%%", bgPct))})",
                             style = MaterialTheme.typography.labelSmall,
                             color = ColorBg,
                             fontWeight = FontWeight.SemiBold
                         )
                         Text(
-                            text = formatDataSize(bg),
+                            text = ArabicLocale.ltr(formatDataSize(bg)),
                             style = MaterialTheme.typography.bodyMedium,
                             fontWeight = FontWeight.Bold
                         )
@@ -1745,7 +1753,7 @@ private fun TimelineTabContent(
                                 }
                                 Column(horizontalAlignment = Alignment.End) {
                                     Text(
-                                        text = formatDataSize(slotTotal),
+                                        text = ArabicLocale.ltr(formatDataSize(slotTotal)),
                                         style = MaterialTheme.typography.titleSmall,
                                         fontWeight = FontWeight.ExtraBold,
                                         color = if (slotTotal > 0L) MaterialTheme.colorScheme.primary
@@ -1753,7 +1761,7 @@ private fun TimelineTabContent(
                                     )
                                     if (slotTotal > 0L) {
                                         Text(
-                                            text = "↓ ${formatDataSizeCompact(b.rxFor(filter))}  ↑ ${formatDataSizeCompact(b.txFor(filter))}",
+                                            text = "${ArabicLocale.ltr("↓ ${formatDataSizeCompact(b.rxFor(filter))}")}  ${ArabicLocale.ltr("↑ ${formatDataSizeCompact(b.txFor(filter))}")}",
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
@@ -1775,12 +1783,12 @@ private fun TimelineTabContent(
                                         horizontalArrangement = Arrangement.SpaceBetween
                                     ) {
                                         Text(
-                                            text = "واي فاي: ${formatDataSizeCompact(b.wifiTotal)} (↓${formatDataSizeCompact(b.wifiRx)} ↑${formatDataSizeCompact(b.wifiTx)})",
+                                            text = "واي فاي: ${ArabicLocale.ltr(formatDataSizeCompact(b.wifiTotal))} (${ArabicLocale.ltr("↓${formatDataSizeCompact(b.wifiRx)}")} ${ArabicLocale.ltr("↑${formatDataSizeCompact(b.wifiTx)}")})",
                                             style = MaterialTheme.typography.labelSmall,
                                             color = ColorWifi
                                         )
                                         Text(
-                                            text = "بيانات: ${formatDataSizeCompact(b.mobileTotal)}",
+                                            text = "بيانات: ${ArabicLocale.ltr(formatDataSizeCompact(b.mobileTotal))}",
                                             style = MaterialTheme.typography.labelSmall,
                                             color = ColorMobile
                                         )
@@ -1830,6 +1838,7 @@ private fun AppsTabContent(
             value = search,
             onValueChange = onSearchChange,
             placeholder = { Text("ابحث عن تطبيق بالاسم أو الحزمة...") },
+            textStyle = LocalTextStyle.current.copy(textDirection = TextDirection.ContentOrRtl),
             leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
             trailingIcon = if (search.isNotEmpty()) {
                 {
@@ -1982,7 +1991,7 @@ private fun AppUsageRowItem(
                 )
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    text = formatDataSize(itemTotal),
+                    text = ArabicLocale.ltr(formatDataSize(itemTotal)),
                     style = MaterialTheme.typography.bodyMedium,
                     fontWeight = FontWeight.ExtraBold,
                     color = MaterialTheme.colorScheme.onSurface
@@ -2014,11 +2023,11 @@ private fun AppUsageRowItem(
             ) {
                 val detailLine = when (filter) {
                     StatsNetworkFilter.ALL -> buildString {
-                        if (app.wifiTotal > 0L) append("واي فاي ${formatDataSizeCompact(app.wifiTotal)}")
+                        if (app.wifiTotal > 0L) append("واي فاي ${ArabicLocale.ltr(formatDataSizeCompact(app.wifiTotal))}")
                         if (app.wifiTotal > 0L && app.mobileTotal > 0L) append("  •  ")
-                        if (app.mobileTotal > 0L) append("بيانات ${formatDataSizeCompact(app.mobileTotal)}")
+                        if (app.mobileTotal > 0L) append("بيانات ${ArabicLocale.ltr(formatDataSizeCompact(app.mobileTotal))}")
                     }
-                    else -> "↓ ${formatDataSizeCompact(app.rxFor(filter))}  •  ↑ ${formatDataSizeCompact(app.txFor(filter))}"
+                    else -> "${ArabicLocale.ltr("↓ ${formatDataSizeCompact(app.rxFor(filter))}")}  •  ${ArabicLocale.ltr("↑ ${formatDataSizeCompact(app.txFor(filter))}")}"
                 }
                 Text(
                     text = detailLine,
@@ -2029,7 +2038,7 @@ private fun AppUsageRowItem(
                     modifier = Modifier.weight(1f)
                 )
                 Text(
-                    text = String.format(Locale.US, "%.1f%%", sharePct),
+                    text = ArabicLocale.ltr(String.format(Locale.US, "%.1f%%", sharePct)),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.primary,
                     fontWeight = FontWeight.SemiBold
@@ -2193,7 +2202,7 @@ private fun AppDetailSheetContent(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = "${app.packageName}  •  UID ${app.uid}",
+                    text = "${ArabicLocale.ltr(app.packageName)}  •  المعرّف ${app.uid}",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
@@ -2233,26 +2242,26 @@ private fun AppDetailSheetContent(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Text(
-                        text = formatDataSize(app.total),
+                        text = ArabicLocale.ltr(formatDataSize(app.total)),
                         style = MaterialTheme.typography.headlineSmall,
                         fontWeight = FontWeight.ExtraBold
                     )
                 }
                 Column(horizontalAlignment = Alignment.End) {
                     Text(
-                        text = "↓ ${formatDataSize(app.totalRx)}",
+                        text = ArabicLocale.ltr("↓ ${formatDataSize(app.totalRx)}"),
                         style = MaterialTheme.typography.bodySmall,
                         color = ColorRx,
                         fontWeight = FontWeight.SemiBold
                     )
                     Text(
-                        text = "↑ ${formatDataSize(app.totalTx)}",
+                        text = ArabicLocale.ltr("↑ ${formatDataSize(app.totalTx)}"),
                         style = MaterialTheme.typography.bodySmall,
                         color = ColorTx,
                         fontWeight = FontWeight.SemiBold
                     )
                     Text(
-                        text = "الحزم: ${formatCompactNumber(app.totalPackets)}",
+                        text = "الحزم: ${ArabicLocale.ltr(formatCompactNumber(app.totalPackets))}",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -2274,7 +2283,7 @@ private fun AppDetailSheetContent(
                 rx = app.wifiRx,
                 tx = app.wifiTx,
                 percent = if (app.total > 0L) app.wifiTotal * 100f / app.total else 0f,
-                extraNote = "واجهة ${formatDataSizeCompact(app.wifiFg)} • خلفية ${formatDataSizeCompact(app.wifiBg)}"
+                extraNote = "واجهة ${ArabicLocale.ltr(formatDataSizeCompact(app.wifiFg))} • خلفية ${ArabicLocale.ltr(formatDataSizeCompact(app.wifiBg))}"
             )
             NetworkBreakdownCard(
                 modifier = Modifier.weight(1f),
@@ -2286,9 +2295,9 @@ private fun AppDetailSheetContent(
                 tx = app.mobileTx,
                 percent = if (app.total > 0L) app.mobileTotal * 100f / app.total else 0f,
                 extraNote = if (app.mobileRoaming > 0L) {
-                    "تجوال: ${formatDataSizeCompact(app.mobileRoaming)}"
+                    "تجوال: ${ArabicLocale.ltr(formatDataSizeCompact(app.mobileRoaming))}"
                 } else {
-                    "واجهة ${formatDataSizeCompact(app.mobileFg)} • خلفية ${formatDataSizeCompact(app.mobileBg)}"
+                    "واجهة ${ArabicLocale.ltr(formatDataSizeCompact(app.mobileFg))} • خلفية ${ArabicLocale.ltr(formatDataSizeCompact(app.mobileBg))}"
                 }
             )
         }
@@ -2302,13 +2311,13 @@ private fun AppDetailSheetContent(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
-                        text = "في الواجهة: ${formatDataSize(app.totalFg)}",
+                        text = "في الواجهة: ${ArabicLocale.ltr(formatDataSize(app.totalFg))}",
                         style = MaterialTheme.typography.labelSmall,
                         color = ColorFg,
                         fontWeight = FontWeight.SemiBold
                     )
                     Text(
-                        text = "في الخلفية: ${formatDataSize(app.totalBg)}",
+                        text = "في الخلفية: ${ArabicLocale.ltr(formatDataSize(app.totalBg))}",
                         style = MaterialTheme.typography.labelSmall,
                         color = ColorBg,
                         fontWeight = FontWeight.SemiBold
@@ -2360,7 +2369,7 @@ private fun AppDetailSheetContent(
                 )
                 selectedBar?.let { timeline.getOrNull(it) }?.let { chosen ->
                     Text(
-                        text = "${chosen.fullLabel}  ←  ${formatDataSize(chosen.totalFor(filter))} (واي فاي ${formatDataSizeCompact(chosen.wifiTotal)} • بيانات ${formatDataSizeCompact(chosen.mobileTotal)})",
+                        text = "${chosen.fullLabel}  ←  ${ArabicLocale.ltr(formatDataSize(chosen.totalFor(filter)))} (واي فاي ${ArabicLocale.ltr(formatDataSizeCompact(chosen.wifiTotal))} • بيانات ${ArabicLocale.ltr(formatDataSizeCompact(chosen.mobileTotal))})",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.primary,
                         fontWeight = FontWeight.Medium
@@ -2400,6 +2409,7 @@ private fun CustomDateTimeRangeDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
+        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
         Surface(
             modifier = Modifier
                 .fillMaxWidth(0.93f),
@@ -2530,6 +2540,7 @@ private fun CustomDateTimeRangeDialog(
                 }
             }
         }
+        }
     }
 
     // منتقي نطاق الأيام من التقويم (DateRangePicker)
@@ -2563,19 +2574,21 @@ private fun CustomDateTimeRangeDialog(
                 }
             }
         ) {
-            DateRangePicker(
-                state = rangeState,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(460.dp),
-                title = {
-                    Text(
-                        text = "اختر تاريخ البداية والنهاية",
-                        modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = 16.dp),
-                        style = MaterialTheme.typography.titleMedium
-                    )
-                }
-            )
+            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                DateRangePicker(
+                    state = rangeState,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(460.dp),
+                    title = {
+                        Text(
+                            text = "اختر تاريخ البداية والنهاية",
+                            modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = 16.dp),
+                            style = MaterialTheme.typography.titleMedium
+                        )
+                    }
+                )
+            }
         }
     }
 
@@ -2606,7 +2619,18 @@ private fun CustomDateTimeRangeDialog(
                 }
             }
         ) {
-            DatePicker(state = pickerState)
+            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                DatePicker(
+                    state = pickerState,
+                    title = {
+                        Text(
+                            text = if (isStart) "اختر تاريخ البداية" else "اختر تاريخ النهاية",
+                            modifier = Modifier.padding(start = 24.dp, end = 24.dp, top = 16.dp),
+                            style = MaterialTheme.typography.titleMedium
+                        )
+                    }
+                )
+            }
         }
     }
 
@@ -2627,7 +2651,9 @@ private fun CustomDateTimeRangeDialog(
                     modifier = Modifier.fillMaxWidth(),
                     contentAlignment = Alignment.Center
                 ) {
-                    TimePicker(state = timeState)
+                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                        TimePicker(state = timeState)
+                    }
                 }
             },
             confirmButton = {
@@ -2779,23 +2805,13 @@ private fun formatRangeSummary(startMs: Long, endMs: Long): String {
     val dateFmt = SimpleDateFormat("dd/MM/yyyy", Locale.US)
     val timeFmt = SimpleDateFormat("HH:mm", Locale.US)
     return if (sameDay) {
-        "${dateFmt.format(Date(startMs))}  •  ${timeFmt.format(Date(startMs))} - ${timeFmt.format(Date(endMs))}"
+        "${ArabicLocale.ltr(dateFmt.format(Date(startMs)))}  •  ${ArabicLocale.ltr("${timeFmt.format(Date(startMs))} - ${timeFmt.format(Date(endMs))}")}"
     } else {
-        "${dateFmt.format(Date(startMs))} (${timeFmt.format(Date(startMs))}) ← ${dateFmt.format(Date(endMs))} (${timeFmt.format(Date(endMs))})"
+        "${ArabicLocale.ltr("${dateFmt.format(Date(startMs))} (${timeFmt.format(Date(startMs))})")} ← ${ArabicLocale.ltr("${dateFmt.format(Date(endMs))} (${timeFmt.format(Date(endMs))})")}"
     }
 }
 
-private fun formatDurationArabic(durationMs: Long): String {
-    val totalMinutes = (durationMs / 60_000L).coerceAtLeast(1L)
-    val days = totalMinutes / (24L * 60L)
-    val hours = (totalMinutes % (24L * 60L)) / 60L
-    val minutes = totalMinutes % 60L
-    val parts = mutableListOf<String>()
-    if (days > 0L) parts.add("$days يوم")
-    if (hours > 0L) parts.add("$hours ساعة")
-    if (minutes > 0L && days == 0L) parts.add("$minutes دقيقة")
-    return parts.joinToString(" و ")
-}
+private fun formatDurationArabic(durationMs: Long): String = ArabicLocale.formatDuration(durationMs)
 
 private fun localMsToUtcDateMillis(localMs: Long): Long {
     val localCal = Calendar.getInstance().apply { timeInMillis = localMs }

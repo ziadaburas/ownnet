@@ -6,6 +6,7 @@ import com.owntek.ownnet.data.SpeedLimiterRepository
 import com.owntek.ownnet.data.SpeedLimiterSettings
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.locks.LockSupport
 
 /**
  * محرك تحديد السرعة عالي الكفاءة (Token Bucket بدقة النانوثانية):
@@ -84,9 +85,9 @@ object SpeedLimiterEngine {
     }
 
     private const val SHARED_KEY = -1
+    private const val MAX_PARK_SLICE_NANOS = 40_000_000L // 40ms لاستجابة فورية عند تغيير السرعة أو إغلاق الاتصال
 
     private val versionCounter = AtomicInteger(1)
-    private val wakeMonitor = Object()
 
     @Volatile
     private var config = ActiveConfig(
@@ -146,10 +147,7 @@ object SpeedLimiterEngine {
             }
         }
 
-        // إيقاظ أي خيط ينتظر فوراً لتطبيق السرعة الجديدة أو الإيقاف بدون تأخير
-        synchronized(wakeMonitor) {
-            wakeMonitor.notifyAll()
-        }
+        // عند تغير versionCounter تخرج الخيوط تلقائياً من LockSupport.parkNanos خلال أجزاء من الثانية بدون قفل عالمي
     }
 
     fun downloadLimitFor(uid: Int, destPort: Int): Long {
@@ -258,23 +256,14 @@ object SpeedLimiterEngine {
         isCancelled: () -> Boolean
     ) {
         val deadline = System.nanoTime() + totalWaitNanos
-        synchronized(wakeMonitor) {
-            while (!isCancelled() && config.version == expectedVersion) {
-                val remainingNanos = deadline - System.nanoTime()
-                if (remainingNanos <= 0L) break
-                val ms = remainingNanos / 1_000_000L
-                val ns = (remainingNanos % 1_000_000L).toInt()
-                try {
-                    // نقسم الانتظار الطويل (مثل حدود B/s الصغيرة جداً) لفحص الإغلاق دورياً كل 150ms
-                    if (ms > 150L) {
-                        wakeMonitor.wait(150L)
-                    } else {
-                        wakeMonitor.wait(ms, ns)
-                    }
-                } catch (_: InterruptedException) {
-                    Thread.currentThread().interrupt()
-                    break
-                }
+        while (!isCancelled() && config.version == expectedVersion) {
+            val remainingNanos = deadline - System.nanoTime()
+            if (remainingNanos <= 0L) break
+            val slice = if (remainingNanos > MAX_PARK_SLICE_NANOS) MAX_PARK_SLICE_NANOS else remainingNanos
+            LockSupport.parkNanos(slice)
+            if (Thread.interrupted()) {
+                Thread.currentThread().interrupt()
+                break
             }
         }
     }

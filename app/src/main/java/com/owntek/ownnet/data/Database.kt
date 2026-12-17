@@ -54,11 +54,17 @@ interface ConnectionDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(c: ConnectionEntity)
 
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(list: List<ConnectionEntity>)
+
     @Query("SELECT * FROM connections ORDER BY startedAt DESC")
     fun all(): Flow<List<ConnectionEntity>>
 
     @Query("SELECT * FROM connections WHERE startedAt BETWEEN :startMs AND :endMs")
     suspend fun inRange(startMs: Long, endMs: Long): List<ConnectionEntity>
+
+    @Query("DELETE FROM connections WHERE flowKey NOT IN (SELECT flowKey FROM connections ORDER BY lastActiveAt DESC LIMIT :keep)")
+    suspend fun pruneOld(keep: Int = 500)
 
     @Query("DELETE FROM connections")
     suspend fun clear()

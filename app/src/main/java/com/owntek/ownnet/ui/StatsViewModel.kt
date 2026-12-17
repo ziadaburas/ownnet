@@ -18,6 +18,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -124,7 +125,8 @@ class StatsViewModel(app: Application) : AndroidViewModel(app) {
             AppUsageSort.UPLOAD -> filtered.sortedByDescending { it.txFor(filter) }
             AppUsageSort.BACKGROUND -> filtered.sortedByDescending { it.bgFor(filter) }
         }
-    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    }.flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val filteredTimeline: StateFlow<List<TimelineBucket>> = combine(
         _report,
@@ -139,7 +141,8 @@ class StatsViewModel(app: Application) : AndroidViewModel(app) {
         } else {
             base.sortedByDescending { it.startMs }
         }
-    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    }.flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     private var reportJob: Job? = null
     private var bucketDetailJob: Job? = null

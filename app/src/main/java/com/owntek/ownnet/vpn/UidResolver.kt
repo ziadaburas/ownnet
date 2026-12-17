@@ -8,30 +8,33 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 
 /**
- * حل الـ UID: نحاول معرفة التطبيق صاحب الاتصال (API 29+ عبر getConnectionOwnerUid).
- * تعمل على UDP و TCP. قبل ذلك تم تحويل IP→المنفذ المحلي عبر تتبع NAT.
+ * حل الـ UID للتطبيق صاحب الاتصال (API 29+ عبر getConnectionOwnerUid):
+ * - يدعم IPv4 و IPv6 مباشرة من مصفوفات البايتات بدون تحليل نصي (Zero-DNS-Lookup).
+ * - يخزن مرجع ConnectivityManager لتجنب استدعاء getSystemService على كل حزمة.
  */
 object UidResolver {
 
     private const val TAG = "UidResolver"
+    @Volatile private var cachedCm: ConnectivityManager? = null
 
     fun resolve(
         ctx: Context,
-        protocol: Int,          // 6=TCP, 17=UDP
-        remoteIp: String,
+        protocol: Int,              // 6=TCP, 17=UDP
+        remoteIpBytes: ByteArray,
         remotePort: Int,
-        localPort: Int,         // منفذ المقبس المحلي الذي فتحناه في الـ forwarder
-        localIp: String? = null // اختياري: عنوان IP المحلي للـ VPN
+        localPort: Int,
+        localIpBytes: ByteArray? = null
     ): Int {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return -1
         return try {
-            val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-            val localAddress = if (localIp != null) {
-                InetSocketAddress(InetAddress.getByName(localIp), localPort)
+            val cm = cachedCm ?: (ctx.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager)
+                .also { cachedCm = it }
+            val localAddress = if (localIpBytes != null) {
+                InetSocketAddress(InetAddress.getByAddress(localIpBytes), localPort)
             } else {
                 InetSocketAddress(localPort)
             }
-            val remoteAddress = InetSocketAddress(InetAddress.getByName(remoteIp), remotePort)
+            val remoteAddress = InetSocketAddress(InetAddress.getByAddress(remoteIpBytes), remotePort)
             cm.getConnectionOwnerUid(protocol, localAddress, remoteAddress)
         } catch (e: Exception) {
             Log.w(TAG, "resolve failed: ${e.message}")

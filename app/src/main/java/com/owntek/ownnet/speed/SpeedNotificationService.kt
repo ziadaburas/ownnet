@@ -15,6 +15,10 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Rect
 import android.graphics.Typeface
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
@@ -32,12 +36,17 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.util.Collections
 import java.util.Locale
 import kotlin.math.roundToLong
 
@@ -59,6 +68,12 @@ class SpeedNotificationService : Service() {
             get() = _isRunning.value
             private set(value) { _isRunning.value = value }
 
+        private val _isNotificationVisible = MutableStateFlow(false)
+        val isNotificationVisibleFlow: StateFlow<Boolean> = _isNotificationVisible
+
+        private val _isInternetConnected = MutableStateFlow(false)
+        val isInternetConnectedFlow: StateFlow<Boolean> = _isInternetConnected
+
         private val _downSpeed = MutableStateFlow(0L)
         val downSpeed: StateFlow<Long> = _downSpeed
 
@@ -75,15 +90,22 @@ class SpeedNotificationService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private lateinit var settingsRepo: SettingsRepository
     @Volatile private var settings = Settings()
+    private val _settingsState = MutableStateFlow(Settings())
+    private val _startingFromAction = MutableStateFlow(false)
     @Volatile private var lastSources: Set<SpeedSource> = settings.speedSources
     private var lastRx = 0L
     private var lastTx = 0L
     private var lastTime = System.currentTimeMillis()
     @Volatile private var channelCreated = false
-    private var observingSettings = false
-    private var loopJob: Job? = null
+    @Volatile private var isInForeground = false
+    @Volatile private var isNotifPosted = false
+    private val notifLock = Any()
+    private val activeInternetNetworks = Collections.synchronizedSet(mutableSetOf<Network>())
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var settingsJob: Job? = null
+    private var initJob: Job? = null
+    private var monitorJob: Job? = null
     private var stopJob: Job? = null
-    @Volatile private var startingFromAction = false
     private val drawLock = Any()
     private val cachedArrowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
@@ -112,16 +134,133 @@ class SpeedNotificationService : Service() {
         settingsRepo = SettingsRepository(this)
         isRunning = true
         TileUpdater.requestSpeedTileUpdate(this)
+        registerNetworkMonitor()
 
-        // نبدأ خدمة المقدمة فوراً بدون أي I/O على الخيط الرئيسي ثم نحمّل الإعدادات والعدادات على خيط خلفي
-        startForegroundCompat(buildNotification(0L, 0L))
-        loopJob = scope.launch {
-            runCatching { settingsRepo.settings.first() }.getOrNull()?.let { loaded ->
-                settings = if (startingFromAction) loaded.copy(showSpeedNotification = true) else loaded
-            }
-            resetBaseline(settings.speedSources)
-            loop()
+        // نبدأ خدمة المقدمة فوراً بدون أي I/O على الخيط الرئيسي ثم نحمّل الإعدادات ونضبط العرض حسب حالة الاتصال
+        synchronized(notifLock) {
+            startForegroundCompat(buildNotification(0L, 0L))
+            isInForeground = true
+            isNotifPosted = true
         }
+        initJob = scope.launch {
+            val loaded = runCatching { settingsRepo.settings.first() }.getOrDefault(Settings())
+            val initial = if (_startingFromAction.value) loaded.copy(showSpeedNotification = true) else loaded
+            settings = initial
+            _settingsState.value = initial
+            if (!initial.showSpeedNotification && !_startingFromAction.value) {
+                hideNotification()
+                stopSelf()
+                return@launch
+            }
+            startSettingsObserver()
+            startVisibilityMonitor()
+        }
+    }
+
+    private fun registerNetworkMonitor() {
+        if (networkCallback != null) return
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        _isInternetConnected.value = NetworkSpeedReader.isConnectedToInternet(this)
+        val request = NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .build()
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                val caps = runCatching { cm.getNetworkCapabilities(network) }.getOrNull()
+                if (caps != null && NetworkSpeedReader.isInternetNetworkCapabilities(caps)) {
+                    activeInternetNetworks.add(network)
+                }
+                refreshConnectivityState(fromLost = false)
+            }
+
+            override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                val isNet = NetworkSpeedReader.isInternetNetworkCapabilities(networkCapabilities)
+                if (isNet) {
+                    activeInternetNetworks.add(network)
+                } else {
+                    activeInternetNetworks.remove(network)
+                }
+                refreshConnectivityState(fromLost = !isNet)
+            }
+
+            override fun onLost(network: Network) {
+                activeInternetNetworks.remove(network)
+                refreshConnectivityState(fromLost = true)
+            }
+
+            override fun onUnavailable() {
+                activeInternetNetworks.clear()
+                refreshConnectivityState(fromLost = true)
+            }
+        }
+        runCatching {
+            cm.registerNetworkCallback(request, cb)
+            networkCallback = cb
+        }
+    }
+
+    private fun unregisterNetworkMonitor() {
+        val cb = networkCallback ?: return
+        networkCallback = null
+        activeInternetNetworks.clear()
+        runCatching {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            cm.unregisterNetworkCallback(cb)
+        }
+    }
+
+    private fun refreshConnectivityState(fromLost: Boolean) {
+        val connected = if (fromLost) {
+            activeInternetNetworks.isNotEmpty()
+        } else {
+            activeInternetNetworks.isNotEmpty() || NetworkSpeedReader.isConnectedToInternet(this)
+        }
+        _isInternetConnected.value = connected
+    }
+
+    private fun shouldShowNotification(): Boolean {
+        val enabled = settings.showSpeedNotification || _startingFromAction.value
+        if (!enabled) return false
+        return !settings.showSpeedOnlyWhenConnected || _isInternetConnected.value
+    }
+
+    private fun showOrUpdateNotification(down: Long, up: Long) = synchronized(notifLock) {
+        if (!isRunning) return@synchronized
+        val notif = buildNotification(down, up)
+        if (!isInForeground) {
+            val promoted = runCatching {
+                startForegroundCompat(notif)
+                true
+            }.getOrDefault(false)
+            if (promoted) {
+                isInForeground = true
+                isNotifPosted = true
+                _isNotificationVisible.value = true
+                return@synchronized
+            }
+        }
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        runCatching { nm.notify(NOTIF_ID, notif) }
+        isNotifPosted = true
+        _isNotificationVisible.value = true
+    }
+
+    private fun hideNotification() = synchronized(notifLock) {
+        if (isInForeground) {
+            runCatching {
+                ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+            }
+            isInForeground = false
+        }
+        if (isNotifPosted || _isNotificationVisible.value) {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            runCatching { nm.cancel(NOTIF_ID) }
+            isNotifPosted = false
+        }
+        _isNotificationVisible.value = false
+        _downSpeed.value = 0L
+        _upSpeed.value = 0L
     }
 
     private fun resetBaseline(sources: Set<SpeedSource>) {
@@ -140,12 +279,65 @@ class SpeedNotificationService : Service() {
         }
     }
 
+    private fun startSettingsObserver() {
+        if (settingsJob?.isActive == true) return
+        settingsJob = scope.launch {
+            settingsRepo.settings.collectLatest { s ->
+                val prev = settings
+                val effective = if (_startingFromAction.value) {
+                    s.copy(showSpeedNotification = true)
+                } else {
+                    s
+                }
+                settings = effective
+                _settingsState.value = effective
+                if (!effective.showSpeedNotification && !_startingFromAction.value) {
+                    hideNotification()
+                    stopSelf()
+                    return@collectLatest
+                }
+                if (effective.speedSources != prev.speedSources) {
+                    resetBaseline(effective.speedSources)
+                }
+                if (_isNotificationVisible.value &&
+                    (effective.unit != prev.unit ||
+                        effective.mode != prev.mode ||
+                        effective.splitStatusBarSpeed != prev.splitStatusBarSpeed)
+                ) {
+                    showOrUpdateNotification(_downSpeed.value, _upSpeed.value)
+                }
+            }
+        }
+    }
+
+    private fun startVisibilityMonitor() {
+        if (monitorJob?.isActive == true) return
+        monitorJob = scope.launch {
+            combine(_settingsState, _isInternetConnected, _startingFromAction) { s, connected, starting ->
+                val enabled = s.showSpeedNotification || starting
+                enabled && (!s.showSpeedOnlyWhenConnected || connected)
+            }
+                .distinctUntilChanged()
+                .collectLatest { shouldShow ->
+                    if (!isRunning) return@collectLatest
+                    if (!shouldShow) {
+                        hideNotification()
+                        return@collectLatest
+                    }
+                    resetBaseline(settings.speedSources)
+                    showOrUpdateNotification(0L, 0L)
+                    loop()
+                }
+        }
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
-                loopJob?.cancel()
+                initJob?.cancel()
+                monitorJob?.cancel()
                 isRunning = false
-                ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+                hideNotification()
                 TileUpdater.requestSpeedTileUpdate(this)
                 stopJob?.cancel()
                 stopJob = scope.launch {
@@ -156,42 +348,34 @@ class SpeedNotificationService : Service() {
             }
             ACTION_START -> {
                 stopJob?.cancel()
-                startingFromAction = true
-                settings = settings.copy(showSpeedNotification = true)
+                _startingFromAction.value = true
+                val updated = settings.copy(showSpeedNotification = true)
+                settings = updated
+                _settingsState.value = updated
                 if (!isRunning) {
                     isRunning = true
-                    startForegroundCompat(buildNotification(0L, 0L))
+                    registerNetworkMonitor()
                     TileUpdater.requestSpeedTileUpdate(this)
                 }
-                if (loopJob?.isActive != true) {
-                    loopJob = scope.launch {
-                        resetBaseline(settings.speedSources)
-                        loop()
+                synchronized(notifLock) {
+                    if (!isInForeground) {
+                        runCatching {
+                            startForegroundCompat(buildNotification(_downSpeed.value, _upSpeed.value))
+                            isInForeground = true
+                            isNotifPosted = true
+                        }
                     }
+                }
+                // إذا كان المراقب قد بدأ بالفعل ولم يكن الجهاز متصلاً نخفي الإشعار فوراً بعد استيفاء startForeground
+                if (monitorJob?.isActive == true && !shouldShowNotification()) {
+                    hideNotification()
+                } else if (initJob?.isActive != true && monitorJob?.isActive != true) {
+                    startSettingsObserver()
+                    startVisibilityMonitor()
                 }
                 scope.launch {
                     runCatching { settingsRepo.setShowSpeed(true) }
-                    startingFromAction = false
-                }
-            }
-        }
-        if (!observingSettings) {
-            observingSettings = true
-            scope.launch {
-                settingsRepo.settings.collectLatest { s ->
-                    val prevSources = settings.speedSources
-                    if (startingFromAction) {
-                        settings = s.copy(showSpeedNotification = true)
-                    } else {
-                        settings = s
-                        if (!s.showSpeedNotification) {
-                            stopSelf()
-                            return@collectLatest
-                        }
-                    }
-                    if (s.speedSources != prevSources) {
-                        resetBaseline(s.speedSources)
-                    }
+                    _startingFromAction.value = false
                 }
             }
         }
@@ -199,19 +383,21 @@ class SpeedNotificationService : Service() {
     }
 
     private suspend fun loop() {
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        while (isRunning) {
+        while (currentCoroutineContext().isActive && isRunning) {
             val interval = settings.updateIntervalMs.toLong().coerceAtLeast(250L)
             delay(interval)
+
+            if (!shouldShowNotification()) {
+                hideNotification()
+                return
+            }
 
             val currentSources = settings.speedSources
             if (currentSources != lastSources) {
                 resetBaseline(currentSources)
                 _downSpeed.value = 0L
                 _upSpeed.value = 0L
-                if (settings.showSpeedNotification || startingFromAction) {
-                    nm.notify(NOTIF_ID, buildNotification(0L, 0L))
-                }
+                showOrUpdateNotification(0L, 0L)
                 continue
             }
 
@@ -233,11 +419,16 @@ class SpeedNotificationService : Service() {
             _sessionDownBytes.value += rxDelta
             _sessionUpBytes.value += txDelta
 
-            if (!settings.showSpeedNotification && !startingFromAction) {
+            if (!settings.showSpeedNotification && !_startingFromAction.value) {
+                hideNotification()
                 stopSelf()
                 return
             }
-            nm.notify(NOTIF_ID, buildNotification(downBytesPerSec, upBytesPerSec))
+            if (!shouldShowNotification()) {
+                hideNotification()
+                return
+            }
+            showOrUpdateNotification(downBytesPerSec, upBytesPerSec)
         }
     }
 
@@ -539,10 +730,10 @@ class SpeedNotificationService : Service() {
     }
 
     override fun onDestroy() {
+        unregisterNetworkMonitor()
         isRunning = false
+        hideNotification()
         TileUpdater.requestSpeedTileUpdate(this)
-        _downSpeed.value = 0L
-        _upSpeed.value = 0L
         scope.cancel()
         super.onDestroy()
     }

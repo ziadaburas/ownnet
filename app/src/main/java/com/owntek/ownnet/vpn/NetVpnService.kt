@@ -454,18 +454,36 @@ class NetVpnService : VpnService() {
                         if (allowedUid == null) {
                             continue
                         }
-                        if (!TrafficHub.isConnectionActive(flowKey)) {
-                            TrafficHub.startConnection(
-                                flowKey, allowedUid,
-                                packageNameFor(allowedUid), appNameFor(allowedUid),
-                                "UDP", pkt.destIp, pkt.destPort, System.currentTimeMillis()
-                            )
-                        }
                         val srcBytes = pkt.srcIpBytes
                         val dstBytes = pkt.dstIpBytes
                         val srcPort = pkt.sourcePort
                         val dstPort = pkt.destPort
                         val isDns = (dstPort == 53)
+                        if (!TrafficHub.isConnectionActive(flowKey)) {
+                            val resolvedDomain = if (isDns) {
+                                ConnectionInspector.extractDnsQueryDomain(pkt.payload, pkt.payload.size)
+                            } else {
+                                ConnectionInspector.lookupDomain(pkt.destIp)
+                            }
+                            val initialUrl = ConnectionInspector.buildDefaultUrl(
+                                protocol = "UDP",
+                                domain = resolvedDomain,
+                                ip = pkt.destIp,
+                                port = dstPort
+                            )
+                            TrafficHub.startConnection(
+                                flowKey = flowKey,
+                                uid = allowedUid,
+                                packageName = packageNameFor(allowedUid),
+                                appName = appNameFor(allowedUid),
+                                protocol = "UDP",
+                                host = pkt.destIp,
+                                port = dstPort,
+                                now = System.currentTimeMillis(),
+                                domain = resolvedDomain,
+                                url = initialUrl
+                            )
+                        }
                         val redirectDnsIp = if (isDns) redirectedDnsIpFor(dstBytes) else null
                         udp.forward(
                             flowKey = flowKey,
@@ -475,6 +493,9 @@ class NetVpnService : VpnService() {
                             payload = pkt.payload,
                             overrideDestIpBytes = redirectDnsIp
                         ) { replyBuf, replyLen ->
+                            if (isDns) {
+                                ConnectionInspector.recordDnsResponse(replyBuf, replyLen)
+                            }
                             val prio = PriorityTrafficEngine.priorityFor(allowedUid)
                             val packets = IpPacket.buildUdpPackets(
                                 srcIp = dstBytes,

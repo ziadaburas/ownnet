@@ -256,6 +256,40 @@ object NetworkSpeedReader {
         }
     }.getOrDefault(false)
 
+    /**
+     * يتحقق هل الجهاز متصل فعلياً بالإنترنت (واي فاي أو بيانات الجوال أو إيثرنت)،
+     * مع استبعاد نفق الـ VPN المحلي حتى لا يُحتسب اتصالاً بالإنترنت عند انقطاع الواي فاي والبيانات.
+     */
+    fun isConnectedToInternet(context: Context): Boolean = runCatching {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            @Suppress("DEPRECATION")
+            for (net in cm.allNetworks) {
+                val caps = cm.getNetworkCapabilities(net) ?: continue
+                if (isInternetNetworkCapabilities(caps)) return true
+            }
+            val activeCaps = cm.activeNetwork?.let { cm.getNetworkCapabilities(it) }
+            activeCaps != null && isInternetNetworkCapabilities(activeCaps)
+        } else {
+            @Suppress("DEPRECATION")
+            val info = cm.activeNetworkInfo
+            @Suppress("DEPRECATION")
+            info?.isConnected == true && (
+                info.type == ConnectivityManager.TYPE_WIFI ||
+                    info.type == ConnectivityManager.TYPE_MOBILE ||
+                    info.type == ConnectivityManager.TYPE_ETHERNET
+                )
+        }
+    }.getOrDefault(false)
+
+    fun isInternetNetworkCapabilities(caps: NetworkCapabilities): Boolean {
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return false
+        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return false
+        return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+    }
+
     private fun hasActiveTransport(context: Context, transport: Int): Boolean = runCatching {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {

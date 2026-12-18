@@ -261,6 +261,7 @@ class TcpForwarder(private val service: NetVpnService) {
         val uid: Int,
         val client: ByteArray,   // IP العميل داخل الـ TUN (4 أو 16 بايت)
         val dstIp: ByteArray,    // IP الوجهة (4 أو 16 بايت)
+        val dstIpStr: String,
         val srcPort: Int,
         val dstPort: Int,
         initialClientSeq: Long
@@ -284,6 +285,62 @@ class TcpForwarder(private val service: NetVpnService) {
         val oooBuffer = TreeMap<Long, ByteArray> { a, b -> seqDiff(a, b) }
         val queuedBytes = AtomicLong(0L)
         @Volatile var lastAdvertisedWindow: Int = 65535
+        private var inspectDone = false
+        private var inspectBuf: ByteArray? = null
+        private var inspectLen = 0
+
+        /** يفحص بداية بيانات العميل لاستخراج TLS SNI أو HTTP Host والرابط الكامل دون إبطاء المسار. */
+        fun inspectUploadChunk(chunk: ByteArray) {
+            if (inspectDone || chunk.isEmpty()) return
+            if (dstPort == 53 && chunk.size > 14) {
+                val query = ConnectionInspector.extractDnsQueryDomain(
+                    chunk.copyOfRange(2, chunk.size),
+                    chunk.size - 2
+                )
+                if (query != null) {
+                    TrafficHub.updateConnectionMeta(flowKey, domain = query, url = "dns://$query")
+                }
+                inspectDone = true
+                inspectBuf = null
+                return
+            }
+
+            if (inspectBuf == null) {
+                val res = ConnectionInspector.inspectTcpClientPayload(chunk, chunk.size, dstIpStr, dstPort)
+                if (res != null) {
+                    TrafficHub.updateConnectionMeta(flowKey, res.domain, res.url, res.httpMethod)
+                    inspectDone = true
+                    return
+                }
+                if (!ConnectionInspector.mightNeedMoreBytes(chunk, chunk.size) || chunk.size >= 4096) {
+                    inspectDone = true
+                    return
+                }
+                val buf = ByteArray(4096)
+                val toCopy = minOf(chunk.size, buf.size)
+                System.arraycopy(chunk, 0, buf, 0, toCopy)
+                inspectBuf = buf
+                inspectLen = toCopy
+                return
+            }
+
+            val buf = inspectBuf ?: return
+            val space = buf.size - inspectLen
+            val toCopy = minOf(chunk.size, space)
+            if (toCopy > 0) {
+                System.arraycopy(chunk, 0, buf, inspectLen, toCopy)
+                inspectLen += toCopy
+            }
+            val res = ConnectionInspector.inspectTcpClientPayload(buf, inspectLen, dstIpStr, dstPort)
+            if (res != null) {
+                TrafficHub.updateConnectionMeta(flowKey, res.domain, res.url, res.httpMethod)
+                inspectDone = true
+                inspectBuf = null
+            } else if (inspectLen >= 4096 || !ConnectionInspector.mightNeedMoreBytes(buf, inspectLen)) {
+                inspectDone = true
+                inspectBuf = null
+            }
+        }
 
         fun currentAdvertisedWindow(): Int {
             if (writeQueue.remainingCapacity() <= 4) return 0
@@ -299,6 +356,8 @@ class TcpForwarder(private val service: NetVpnService) {
                 synchronized(lock) {
                     oooBuffer.clear()
                 }
+                inspectDone = true
+                inspectBuf = null
                 writeQueue.clear()
                 queuedBytes.set(0L)
                 writeQueue.offer(POISON_PILL)
@@ -369,6 +428,7 @@ class TcpForwarder(private val service: NetVpnService) {
                 uid = allowedUid,
                 client = pkt.srcIpBytes,
                 dstIp = pkt.dstIpBytes,
+                dstIpStr = pkt.destIp,
                 srcPort = pkt.sourcePort,
                 dstPort = pkt.destPort,
                 initialClientSeq = (pkt.tcpSeq + 1L) and 0xFFFFFFFFL
@@ -376,10 +436,19 @@ class TcpForwarder(private val service: NetVpnService) {
             if (sessions.putIfAbsent(flowKey, ses) != null) return
 
             val uidForLog = allowedUid.coerceAtLeast(0)
+            val cachedDomain = ConnectionInspector.lookupDomain(pkt.destIp)
+            val initialUrl = ConnectionInspector.buildDefaultUrl("TCP", cachedDomain, pkt.destIp, pkt.destPort)
             TrafficHub.startConnection(
-                flowKey, uidForLog,
-                service.packageNameFor(uidForLog), service.appNameFor(uidForLog),
-                "TCP", pkt.destIp, pkt.destPort, System.currentTimeMillis()
+                flowKey = flowKey,
+                uid = uidForLog,
+                packageName = service.packageNameFor(uidForLog),
+                appName = service.appNameFor(uidForLog),
+                protocol = "TCP",
+                host = pkt.destIp,
+                port = pkt.destPort,
+                now = System.currentTimeMillis(),
+                domain = cachedDomain,
+                url = initialUrl
             )
 
             if (!tryExecute { connectAndRelay(ses, tun) }) {
@@ -617,6 +686,8 @@ class TcpForwarder(private val service: NetVpnService) {
                             break
                         }
 
+                        ses.inspectUploadChunk(chunk)
+
                         val desiredTos = PriorityTrafficEngine.dscpTrafficClassFor(ses.uid)
                         if (desiredTos != appliedTos) {
                             appliedTos = desiredTos
@@ -691,6 +762,10 @@ class TcpForwarder(private val service: NetVpnService) {
                 }
                 if (n < 0) break
                 if (n == 0) continue
+
+                if (ses.dstPort == 53 && n > 14) {
+                    ConnectionInspector.recordDnsResponse(buf.copyOfRange(2, n), n - 2)
+                }
 
                 PriorityTrafficEngine.yieldIfContended(
                     uid = ses.uid,

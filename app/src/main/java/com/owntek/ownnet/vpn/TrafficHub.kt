@@ -23,14 +23,17 @@ data class LiveConnection(
     val packageName: String,
     val appName: String,
     val protocol: String,
-    val host: String,
+    val host: String,           // عنوان الـ IP الوجهة
     val port: Int,
     val startedAt: Long,
     val lastActiveAt: Long,
     val bytesUp: Long,
     val bytesDown: Long,
-    val state: String,      // ACTIVE / FINISHED / ERROR
-    val error: String? = null
+    val state: String,          // ACTIVE / FINISHED / ERROR
+    val error: String? = null,
+    val domain: String? = null, // اسم المضيف (Host/Domain من HTTP أو TLS SNI أو DNS)
+    val url: String = "",       // الرابط الكامل (أو رابط المضيف مع البروتوكول)
+    val httpMethod: String? = null
 )
 
 /**
@@ -53,13 +56,19 @@ object TrafficHub {
         val protocol: String,
         val host: String,
         val port: Int,
-        val startedAt: Long
+        val startedAt: Long,
+        initialDomain: String?,
+        initialUrl: String,
+        initialHttpMethod: String?
     ) {
         val lastActiveAt = AtomicLong(startedAt)
         val bytesUp = AtomicLong(0L)
         val bytesDown = AtomicLong(0L)
         @Volatile var state: String = "ACTIVE"
         @Volatile var error: String? = null
+        @Volatile var domain: String? = initialDomain
+        @Volatile var url: String = initialUrl
+        @Volatile var httpMethod: String? = initialHttpMethod
         val dbDirty = AtomicBoolean(true)
 
         fun toSnapshot(): LiveConnection = LiveConnection(
@@ -75,7 +84,10 @@ object TrafficHub {
             bytesUp = bytesUp.get(),
             bytesDown = bytesDown.get(),
             state = state,
-            error = error
+            error = error,
+            domain = domain,
+            url = url,
+            httpMethod = httpMethod
         )
     }
 
@@ -160,14 +172,65 @@ object TrafficHub {
         protocol: String,
         host: String,
         port: Int,
-        now: Long
+        now: Long,
+        domain: String? = null,
+        url: String? = null,
+        httpMethod: String? = null
     ) {
-        val entry = MutableEntry(flowKey, uid, packageName, appName, protocol, host, port, now)
+        val effectiveUrl = url?.takeIf { it.isNotBlank() }
+            ?: ConnectionInspector.buildDefaultUrl(protocol, domain, host, port)
+        val entry = MutableEntry(
+            flowKey = flowKey,
+            uid = uid,
+            packageName = packageName,
+            appName = appName,
+            protocol = protocol,
+            host = host,
+            port = port,
+            startedAt = now,
+            initialDomain = domain,
+            initialUrl = effectiveUrl,
+            initialHttpMethod = httpMethod
+        )
         entries[flowKey] = entry
         if (entries.size > MAX_LIVE_ENTRIES) {
             trimEntries()
         }
         uiDirty.set(true)
+    }
+
+    /** يحدّث اسم المضيف والرابط الكامل لاتصال حي بعد استخراج HTTP/TLS SNI/DNS. */
+    fun updateConnectionMeta(
+        flowKey: String,
+        domain: String? = null,
+        url: String? = null,
+        httpMethod: String? = null
+    ) {
+        val e = entries[flowKey] ?: return
+        var changed = false
+        if (!domain.isNullOrBlank() && e.domain != domain) {
+            e.domain = domain
+            changed = true
+        }
+        if (!url.isNullOrBlank() && e.url != url) {
+            e.url = url
+            changed = true
+        }
+        if (!httpMethod.isNullOrBlank() && e.httpMethod != httpMethod) {
+            e.httpMethod = httpMethod
+            changed = true
+        }
+        if (changed) {
+            e.dbDirty.set(true)
+            uiDirty.set(true)
+        }
+    }
+
+    /** يحذف جميع الاتصالات المعروضة حالياً من الشاشة فوراً. */
+    fun clearConnections() {
+        entries.clear()
+        uiDirty.set(false)
+        _live.value = emptyMap()
     }
 
     /** المسار الساخن — خالٍ تماماً من الأقفال والتخصيصات (Zero-Lock, Zero-Allocation). */

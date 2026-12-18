@@ -3,6 +3,7 @@ package com.owntek.ownnet.ui
 import android.app.Application
 import android.content.Intent
 import android.content.pm.ApplicationInfo
+import android.net.Uri
 import android.net.VpnService
 import android.os.Process
 import androidx.core.content.ContextCompat
@@ -23,8 +24,15 @@ import com.owntek.ownnet.data.SpeedSource
 import com.owntek.ownnet.speed.SpeedNotificationService
 import com.owntek.ownnet.tile.ProfileTileManager
 import com.owntek.ownnet.tile.TileUpdater
+import com.owntek.ownnet.vpn.LiveConnection
 import com.owntek.ownnet.vpn.NetVpnService
 import com.owntek.ownnet.vpn.TrafficHub
+import org.json.JSONArray
+import org.json.JSONObject
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
@@ -64,6 +72,9 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
         repo.setShowSpeed(v)
         if (v) startSpeedService() else stopSpeedService()
     }
+    fun setShowOnlyWhenConnected(v: Boolean) = viewModelScope.launch {
+        repo.setShowOnlyWhenConnected(v)
+    }
     fun setInterval(v: Int) = viewModelScope.launch { repo.setInterval(v) }
     fun setUnit(u: com.owntek.ownnet.data.SpeedUnit) = viewModelScope.launch { repo.setUnit(u) }
     fun setMode(m: com.owntek.ownnet.data.SpeedMode) = viewModelScope.launch { repo.setMode(m) }
@@ -84,6 +95,7 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
     val liveDownSpeed: StateFlow<Long> = SpeedNotificationService.downSpeed
     val liveUpSpeed: StateFlow<Long> = SpeedNotificationService.upSpeed
     val speedRunning: StateFlow<Boolean> = SpeedNotificationService.isRunningFlow
+    val speedNotificationVisible: StateFlow<Boolean> = SpeedNotificationService.isNotificationVisibleFlow
     val sessionDownBytes: StateFlow<Long> = SpeedNotificationService.sessionDownBytes
     val sessionUpBytes: StateFlow<Long> = SpeedNotificationService.sessionUpBytes
 
@@ -571,5 +583,75 @@ class ConnectionsViewModel(app: Application) : AndroidViewModel(app) {
 
     fun clearHistory() = viewModelScope.launch(Dispatchers.IO) {
         AppDatabase.get(getApplication()).connectionDao().clear()
+    }
+
+    /** يحذف جميع الاتصالات المعروضة على الشاشة الرئيسية فوراً مع مسح السجل. */
+    fun clearScreenConnections() {
+        TrafficHub.clearConnections()
+        clearHistory()
+    }
+
+    /** يصدّر قائمة الاتصالات المحددة إلى ملف JSON منسّق على المسار الذي اختاره المستخدم. */
+    fun exportConnectionsToUri(
+        uri: Uri,
+        connections: List<LiveConnection>,
+        onResult: (Result<Int>) -> Unit
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val result = runCatching {
+                val jsonText = buildConnectionsJson(connections)
+                val ctx = getApplication<Application>()
+                ctx.contentResolver.openOutputStream(uri)?.use { out ->
+                    out.write(jsonText.toByteArray(Charsets.UTF_8))
+                    out.flush()
+                } ?: error("تعذر فتح الملف للكتابة")
+                connections.size
+            }
+            withContext(Dispatchers.Main) {
+                onResult(result)
+            }
+        }
+    }
+
+    private fun buildConnectionsJson(connections: List<LiveConnection>): String {
+        val now = System.currentTimeMillis()
+        val isoFmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
+            timeZone = TimeZone.getTimeZone("UTC")
+        }
+        val localFmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+
+        val arr = JSONArray()
+        for (c in connections) {
+            val obj = JSONObject()
+            obj.put("flowKey", c.flowKey)
+            obj.put("uid", c.uid)
+            obj.put("appName", c.appName)
+            obj.put("packageName", c.packageName)
+            obj.put("protocol", c.protocol)
+            obj.put("ip", c.host)
+            obj.put("host", c.domain ?: JSONObject.NULL)
+            obj.put("url", c.url.ifBlank { JSONObject.NULL })
+            obj.put("httpMethod", c.httpMethod ?: JSONObject.NULL)
+            obj.put("port", c.port)
+            obj.put("state", c.state)
+            obj.put("bytesUp", c.bytesUp)
+            obj.put("bytesDown", c.bytesDown)
+            obj.put("totalBytes", c.bytesUp + c.bytesDown)
+            obj.put("startedAt", localFmt.format(Date(c.startedAt)))
+            obj.put("startedAtMs", c.startedAt)
+            obj.put("lastActiveAt", localFmt.format(Date(c.lastActiveAt)))
+            obj.put("lastActiveAtMs", c.lastActiveAt)
+            obj.put("error", c.error ?: JSONObject.NULL)
+            arr.put(obj)
+        }
+
+        val root = JSONObject()
+        root.put("app", "OwnNet")
+        root.put("exportedAt", isoFmt.format(Date(now)))
+        root.put("exportedAtMs", now)
+        root.put("profile", selectedProfile.value?.name ?: "الكل")
+        root.put("totalConnections", connections.size)
+        root.put("connections", arr)
+        return root.toString(2)
     }
 }

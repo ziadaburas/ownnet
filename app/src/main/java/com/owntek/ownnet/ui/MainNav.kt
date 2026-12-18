@@ -6,7 +6,9 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
@@ -63,6 +65,8 @@ fun MainNav() {
     val netConfigVm: NetworkConfigViewModel = viewModel()
 
     val vpnRunning by connectionsVm.vpnRunning.collectAsState()
+    val speedRunning by settingsVm.speedRunning.collectAsState()
+    val speedVisible by settingsVm.speedNotificationVisible.collectAsState()
     val netConfig by netConfigVm.config.collectAsState()
     val currentRoute = nav.currentBackStackEntryAsState().value?.destination?.route ?: "home"
 
@@ -79,12 +83,13 @@ fun MainNav() {
         Triple("home", "الرئيسية", Icons.Filled.Home),
         Triple("apps", "التطبيقات", Icons.Filled.Apps),
         Triple("limiter", "السرعة", Icons.Filled.Speed),
-        Triple("priority", "الأولوية", Icons.Filled.Bolt),
-        Triple("stats", "الإحصائيات", Icons.Filled.BarChart),
-        Triple("notifications", "الإشعارات", Icons.Filled.Notifications)
+        Triple("priority", "الأولوية", Icons.Filled.Bolt)
     )
 
-    val isSubScreen = currentRoute == "mtu" || currentRoute == "dns"
+    val isSubScreen = currentRoute == "mtu" ||
+        currentRoute == "dns" ||
+        currentRoute == "stats" ||
+        currentRoute == "notifications"
 
     val screenTitle = when (currentRoute) {
         "home" -> "الاتصالات والتحكم بالـ VPN"
@@ -111,6 +116,11 @@ fun MainNav() {
             }
         } else {
             nav.navigate(route) {
+                if (isSubScreen) {
+                    popUpTo(currentRoute) {
+                        inclusive = true
+                    }
+                }
                 launchSingleTop = true
             }
         }
@@ -122,6 +132,8 @@ fun MainNav() {
             OwnNetDrawerSheet(
                 logoBitmap = logoBitmap,
                 vpnRunning = vpnRunning,
+                speedRunning = speedRunning,
+                speedVisible = speedVisible,
                 netConfig = netConfig,
                 currentRoute = currentRoute,
                 onSelectRoute = ::navigateFromDrawer
@@ -209,6 +221,8 @@ fun MainNav() {
 private fun OwnNetDrawerSheet(
     logoBitmap: ImageBitmap?,
     vpnRunning: Boolean,
+    speedRunning: Boolean,
+    speedVisible: Boolean,
     netConfig: NetworkConfig,
     currentRoute: String,
     onSelectRoute: (String) -> Unit
@@ -294,9 +308,48 @@ private fun OwnNetDrawerSheet(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
                     .padding(horizontal = 12.dp, vertical = 14.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                Text(
+                    text = "المراقبة والإحصائيات",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = OwnNetColors.SilverMuted,
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                )
+
+                // 1) الإشعارات ومراقب سرعة الإنترنت
+                val speedSummary = when {
+                    speedRunning && speedVisible -> "نشط في شريط الحالة"
+                    speedRunning -> "مفعّل • بانتظار اتصال الإنترنت"
+                    else -> "مراقب سرعة النت واختصارات الإشعارات"
+                }
+                DrawerOptionCard(
+                    title = "الإشعارات ومراقب السرعة",
+                    subtitle = speedSummary,
+                    icon = Icons.Filled.Notifications,
+                    selected = currentRoute == "notifications",
+                    featureActive = speedRunning,
+                    onClick = { onSelectRoute("notifications") }
+                )
+
+                // 2) إحصائيات الاستهلاك
+                DrawerOptionCard(
+                    title = "إحصائيات الاستهلاك",
+                    subtitle = "استهلاك الواي فاي والبيانات والتطبيقات",
+                    icon = Icons.Filled.BarChart,
+                    selected = currentRoute == "stats",
+                    featureActive = false,
+                    onClick = { onSelectRoute("stats") }
+                )
+
+                HorizontalDivider(
+                    modifier = Modifier.padding(vertical = 4.dp),
+                    color = OwnNetColors.CharcoalBorder.copy(alpha = 0.6f)
+                )
+
                 Text(
                     text = "إعدادات النفق والشبكة",
                     style = MaterialTheme.typography.labelMedium,
@@ -305,7 +358,7 @@ private fun OwnNetDrawerSheet(
                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                 )
 
-                // 1) حجم MTU
+                // 3) حجم MTU
                 val mtuSummary = if (netConfig.customMtuEnabled) {
                     "مفعّل • ${ArabicLocale.ltr("${netConfig.effectiveMtu}")} بايت"
                 } else {
@@ -320,7 +373,7 @@ private fun OwnNetDrawerSheet(
                     onClick = { onSelectRoute("mtu") }
                 )
 
-                // 2) تعديل DNS
+                // 4) تعديل DNS
                 val dnsSummary = if (netConfig.customDnsEnabled) {
                     "مفعّل • ${ArabicLocale.ltr(netConfig.primaryDnsV4.trim())}"
                 } else {
@@ -333,21 +386,6 @@ private fun OwnNetDrawerSheet(
                     selected = currentRoute == "dns",
                     featureActive = netConfig.customDnsEnabled,
                     onClick = { onSelectRoute("dns") }
-                )
-
-                HorizontalDivider(
-                    modifier = Modifier.padding(vertical = 4.dp),
-                    color = OwnNetColors.CharcoalBorder.copy(alpha = 0.6f)
-                )
-
-                // العودة السريعة للرئيسية
-                DrawerOptionCard(
-                    title = "الشاشة الرئيسية",
-                    subtitle = "الاتصالات والتحكم بالـ VPN",
-                    icon = Icons.Filled.Home,
-                    selected = currentRoute == "home",
-                    featureActive = false,
-                    onClick = { onSelectRoute("home") }
                 )
             }
 

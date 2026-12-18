@@ -17,10 +17,13 @@ import androidx.compose.material3.Surface
 import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
+import com.owntek.ownnet.data.SettingsRepository
+import com.owntek.ownnet.speed.SpeedNotificationService
 import com.owntek.ownnet.ui.InstalledAppsStore
 import com.owntek.ownnet.ui.MainNav
 import com.owntek.ownnet.ui.theme.OwnNetTheme
 import com.owntek.ownnet.util.ArabicLocale
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import java.util.Locale
 
@@ -84,6 +87,16 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         lifecycleScope.launch {
             InstalledAppsStore.refreshIfPackageCountChanged(application)
+            val hasNotifPerm = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+                ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.POST_NOTIFICATIONS) ==
+                PackageManager.PERMISSION_GRANTED
+            if (hasNotifPerm && !SpeedNotificationService.isRunning) {
+                val showSpeed = runCatching { SettingsRepository(this@MainActivity).settings.first().showSpeedNotification }
+                    .getOrDefault(false)
+                if (showSpeed) {
+                    startSpeedMonitor()
+                }
+            }
         }
     }
 

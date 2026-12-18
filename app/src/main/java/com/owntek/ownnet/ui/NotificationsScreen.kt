@@ -66,6 +66,7 @@ fun NotificationsScreen(vm: SettingsViewModel = viewModel()) {
     val liveDown by vm.liveDownSpeed.collectAsState()
     val liveUp by vm.liveUpSpeed.collectAsState()
     val speedRunning by vm.speedRunning.collectAsState()
+    val speedVisible by vm.speedNotificationVisible.collectAsState()
     val sessionDown by vm.sessionDownBytes.collectAsState()
     val sessionUp by vm.sessionUpBytes.collectAsState()
     val vpnDown by vm.totalDown.collectAsState()
@@ -106,10 +107,20 @@ fun NotificationsScreen(vm: SettingsViewModel = viewModel()) {
                                 fontWeight = FontWeight.Bold,
                                 color = OwnNetColors.SilverBright
                             )
+                            val statusText = when {
+                                !speedRunning -> "متوقف حالياً"
+                                speedVisible -> "نشط في شريط الحالة"
+                                else -> "في انتظار الاتصال بالإنترنت..."
+                            }
+                            val statusColor = when {
+                                !speedRunning -> OwnNetColors.SilverMuted
+                                speedVisible -> ColorDownload
+                                else -> OwnNetColors.AmberGold
+                            }
                             Text(
-                                text = if (speedRunning) "نشط في شريط الحالة" else "متوقف حالياً",
+                                text = statusText,
                                 style = MaterialTheme.typography.bodySmall,
-                                color = if (speedRunning) ColorDownload else OwnNetColors.SilverMuted
+                                color = statusColor
                             )
                         }
                         Switch(
@@ -163,7 +174,47 @@ fun NotificationsScreen(vm: SettingsViewModel = viewModel()) {
             }
         }
 
-        // 2) بطاقة مصادر قياس السرعة (واي فاي / بيانات الجوال / نقطة الاتصال / البلوتوث / الكل)
+        // 2) خيار عرض السرعة عند الاتصال بالإنترنت فقط أو عرضها دائماً
+        item {
+            ClassicCard(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    ClassicIconBadge(
+                        icon = Icons.Filled.Wifi,
+                        active = s.showSpeedOnlyWhenConnected,
+                        size = 38.dp
+                    )
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            text = "العرض عند الاتصال بالإنترنت فقط",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = OwnNetColors.SilverBright
+                        )
+                        Text(
+                            text = if (s.showSpeedOnlyWhenConnected) {
+                                "تظهر السرعة فقط عند الاتصال بالواي فاي أو بيانات الجوال وتختفي عند انقطاع الاتصال."
+                            } else {
+                                "تُعرض السرعة في شريط الحالة دائماً حتى بدون اتصال بالإنترنت."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Switch(
+                        checked = s.showSpeedOnlyWhenConnected,
+                        onCheckedChange = vm::setShowOnlyWhenConnected,
+                        colors = ownNetSwitchColors()
+                    )
+                }
+            }
+        }
+
+        // 3) بطاقة مصادر قياس السرعة (واي فاي / بيانات الجوال / نقطة الاتصال / البلوتوث / الكل)
         item {
             ClassicCard(modifier = Modifier.fillMaxWidth()) {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {

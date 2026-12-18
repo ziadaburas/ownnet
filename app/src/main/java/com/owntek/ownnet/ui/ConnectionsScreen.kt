@@ -1,5 +1,8 @@
 package com.owntek.ownnet.ui
 
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -15,6 +18,8 @@ import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FilterList
 import androidx.compose.material.icons.filled.PlayArrow
@@ -26,12 +31,14 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -42,6 +49,7 @@ import com.owntek.ownnet.ui.theme.ClassicIconBadge
 import com.owntek.ownnet.ui.theme.ClassicStatusPill
 import com.owntek.ownnet.ui.theme.OwnNetColors
 import com.owntek.ownnet.util.ArabicLocale
+import com.owntek.ownnet.vpn.LiveConnection
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -69,9 +77,32 @@ fun ConnectionsScreen(vm: ConnectionsViewModel = viewModel()) {
     var editingProfile by remember { mutableStateOf<ConnectionProfile?>(null) }
     var deletingProfile by remember { mutableStateOf<ConnectionProfile?>(null) }
 
+    val ctx = LocalContext.current
     val allStatesChecked = selectedStates.containsAll(ConnectionProfileRepository.ALL_STATES)
     val timeFormatter = remember { SimpleDateFormat("HH:mm:ss", Locale.US) }
 
+    var pendingExportSnapshot by remember { mutableStateOf<List<LiveConnection>>(emptyList()) }
+    val exportJsonLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        val snapshot = pendingExportSnapshot
+        pendingExportSnapshot = emptyList()
+        if (uri != null) {
+            vm.exportConnectionsToUri(uri, snapshot) { result ->
+                result.onSuccess { count ->
+                    Toast.makeText(ctx, "تم تصدير $count اتصال إلى ملف JSON بنجاح", Toast.LENGTH_SHORT).show()
+                }.onFailure { err ->
+                    Toast.makeText(
+                        ctx,
+                        "تعذر تصدير الملف: ${err.message ?: "خطأ غير معروف"}",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+        }
+    }
+
+    Box(Modifier.fillMaxSize()) {
     Column(Modifier.fillMaxSize()) {
 
         // 0) أول عنصر في الشاشة الرئيسية: بطاقة تشغيل وإيقاف خدمة VPN مع ملخص الجلسة
@@ -350,8 +381,15 @@ fun ConnectionsScreen(vm: ConnectionsViewModel = viewModel()) {
                 )
             }
         } else {
-            LazyColumn(Modifier.fillMaxSize()) {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(bottom = 148.dp)
+            ) {
                 items(display, key = { it.flowKey }) { c ->
+                    val displayHost = c.domain?.takeIf { it.isNotBlank() } ?: c.host
+                    val fullUrl = c.url.ifBlank { "${c.host}:${c.port}" }
+                    val urlSummary = if (c.httpMethod != null) "${c.httpMethod} $fullUrl" else fullUrl
+
                     ListItem(
                         modifier = Modifier.clickable {
                             expandedKey = if (expandedKey == c.flowKey) null else c.flowKey
@@ -361,17 +399,28 @@ fun ConnectionsScreen(vm: ConnectionsViewModel = viewModel()) {
                         },
                         headlineContent = {
                             Text(
-                                text = "${c.appName} ← ${ArabicLocale.ltr("${c.host}:${c.port}")}",
+                                text = "${c.appName} ← ${ArabicLocale.ltr("$displayHost:${c.port}")}",
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
                         },
                         supportingContent = {
-                            Text(
-                                text = "${ArabicLocale.ltr(c.protocol)}  •  ${ArabicLocale.ltr(fmtBytes(c.bytesUp + c.bytesDown))}",
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = ArabicLocale.ltr(urlSummary),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = OwnNetColors.SteelWifi,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "${ArabicLocale.ltr(c.protocol)}  •  ${ArabicLocale.ltr("${c.host}:${c.port}")}  •  ${ArabicLocale.ltr(fmtBytes(c.bytesUp + c.bytesDown))}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = OwnNetColors.SilverMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         },
                         trailingContent = {
                             Text(
@@ -383,11 +432,24 @@ fun ConnectionsScreen(vm: ConnectionsViewModel = viewModel()) {
                         }
                     )
                     if (expandedKey == c.flowKey) {
-                        Column(Modifier.padding(start = 24.dp, end = 16.dp, bottom = 12.dp)) {
+                        Column(
+                            modifier = Modifier.padding(start = 24.dp, end = 16.dp, bottom = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
                             Text("التطبيق: ${c.appName} (${ArabicLocale.ltr(c.packageName)})", style = MaterialTheme.typography.bodySmall)
+                            Text(
+                                text = "الهوست: ${c.domain?.takeIf { it.isNotBlank() }?.let { ArabicLocale.ltr(it) } ?: "غير متوفر (اتصال مباشر بالـ IP)"}",
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                            Text(
+                                text = "الرابط: ${ArabicLocale.ltr(fullUrl)}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = OwnNetColors.SteelWifi
+                            )
+                            Text("عنوان IP: ${ArabicLocale.ltr("${c.host}:${c.port}")}", style = MaterialTheme.typography.bodySmall)
+                            val protoText = if (c.httpMethod != null) "${c.protocol} (${c.httpMethod})" else c.protocol
+                            Text("البروتوكول: ${ArabicLocale.ltr(protoText)}", style = MaterialTheme.typography.bodySmall)
                             Text("المعرّف: ${ArabicLocale.ltr(c.flowKey)}", style = MaterialTheme.typography.bodySmall)
-                            Text("البروتوكول: ${ArabicLocale.ltr(c.protocol)}", style = MaterialTheme.typography.bodySmall)
-                            Text("الوجهة: ${ArabicLocale.ltr("${c.host}:${c.port}")}", style = MaterialTheme.typography.bodySmall)
                             Text("رفع: ${ArabicLocale.ltr(fmtBytes(c.bytesUp))} — تنزيل: ${ArabicLocale.ltr(fmtBytes(c.bytesDown))} (تحديث مباشر)", style = MaterialTheme.typography.bodySmall)
                             Text("البداية: ${ArabicLocale.ltr(timeFormatter.format(Date(c.startedAt)))}", style = MaterialTheme.typography.bodySmall)
                             Text("آخر نشاط: ${ArabicLocale.ltr(timeFormatter.format(Date(c.lastActiveAt)))}", style = MaterialTheme.typography.bodySmall)
@@ -398,6 +460,69 @@ fun ConnectionsScreen(vm: ConnectionsViewModel = viewModel()) {
                 }
             }
         }
+    }
+
+    // أزرار الإجراءات العائمة في الشاشة الرئيسية فقط (تصدير JSON + حذف الاتصالات من الشاشة)
+    Column(
+        modifier = Modifier
+            .align(Alignment.BottomEnd)
+            .padding(end = 16.dp, bottom = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        FloatingActionButton(
+            onClick = {
+                if (display.isEmpty()) {
+                    Toast.makeText(ctx, "لا توجد اتصالات لتصديرها", Toast.LENGTH_SHORT).show()
+                } else {
+                    pendingExportSnapshot = display
+                    val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+                    exportJsonLauncher.launch("ownnet_connections_$stamp.json")
+                }
+            },
+            containerColor = OwnNetColors.BurgundyPrimary,
+            contentColor = OwnNetColors.SilverBright,
+            shape = RoundedCornerShape(16.dp)
+        ) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Download,
+                    contentDescription = "تصدير الاتصالات إلى ملف JSON",
+                    modifier = Modifier.size(20.dp)
+                )
+                Text(
+                    text = "JSON",
+                    fontSize = 9.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    lineHeight = 10.sp
+                )
+            }
+        }
+
+        FloatingActionButton(
+            onClick = {
+                if (display.isEmpty()) {
+                    Toast.makeText(ctx, "لا توجد اتصالات لحذفها", Toast.LENGTH_SHORT).show()
+                } else {
+                    expandedKey = null
+                    vm.clearScreenConnections()
+                    Toast.makeText(ctx, "تم حذف الاتصالات من الشاشة", Toast.LENGTH_SHORT).show()
+                }
+            },
+            containerColor = Color(0xFF991B2B),
+            contentColor = OwnNetColors.SilverBright,
+            shape = RoundedCornerShape(16.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Filled.DeleteSweep,
+                contentDescription = "حذف الاتصالات من الشاشة",
+                modifier = Modifier.size(24.dp)
+            )
+        }
+    }
     }
 
     // نافذة إضافة بروفايل اتصالات جديد

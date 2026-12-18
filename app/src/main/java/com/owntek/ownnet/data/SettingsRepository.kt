@@ -19,6 +19,7 @@ enum class AppSort { NAME, ALLOWED_FIRST, BLOCKED_FIRST }
 
 data class Settings(
     val showSpeedNotification: Boolean = true,
+    val showSpeedOnlyWhenConnected: Boolean = true,
     val updateIntervalMs: Int = 1000,
     val unit: SpeedUnit = SpeedUnit.AUTO,
     val mode: SpeedMode = SpeedMode.BOTH,
@@ -33,6 +34,7 @@ class SettingsRepository(private val ctx: Context) {
 
     private object K {
         val show = booleanPreferencesKey("show_speed")
+        val showOnlyWhenConnected = booleanPreferencesKey("show_speed_only_when_connected")
         val interval = intPreferencesKey("interval_ms")
         val unit = stringPreferencesKey("unit")
         val mode = stringPreferencesKey("mode")
@@ -56,6 +58,7 @@ class SettingsRepository(private val ctx: Context) {
         }
         Settings(
             showSpeedNotification = p[K.show] ?: true,
+            showSpeedOnlyWhenConnected = p[K.showOnlyWhenConnected] ?: true,
             updateIntervalMs = p[K.interval] ?: 1000,
             unit = runCatching { SpeedUnit.valueOf(p[K.unit] ?: "AUTO") }.getOrDefault(SpeedUnit.AUTO),
             mode = runCatching { SpeedMode.valueOf(p[K.mode] ?: "BOTH") }.getOrDefault(SpeedMode.BOTH),
@@ -68,6 +71,7 @@ class SettingsRepository(private val ctx: Context) {
     }
 
     suspend fun setShowSpeed(v: Boolean) = ctx.dataStore.edit { it[K.show] = v }
+    suspend fun setShowOnlyWhenConnected(v: Boolean) = ctx.dataStore.edit { it[K.showOnlyWhenConnected] = v }
     suspend fun setInterval(v: Int) = ctx.dataStore.edit { it[K.interval] = v }
     suspend fun setUnit(v: SpeedUnit) = ctx.dataStore.edit { it[K.unit] = v.name }
     suspend fun setMode(v: SpeedMode) = ctx.dataStore.edit { it[K.mode] = v.name }

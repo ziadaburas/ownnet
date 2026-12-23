@@ -47,6 +47,8 @@ class UdpForwarder(private val service: NetVpnService) {
         private const val MAX_UDP_QUEUE_PACKETS = 128
         private const val MAX_UDP_THREADS = 128
         private const val UDP_RECV_BUF_SIZE = 8192
+        private const val UDP_IDLE_TIMEOUT_MS = 45_000
+        private const val DNS_POST_REPLY_TIMEOUT_MS = 1_500
         private val UDP_POISON_PILL = ByteArray(0)
     }
 
@@ -88,6 +90,14 @@ class UdpForwarder(private val service: NetVpnService) {
         false
     }
 
+    fun hasSocket(flowKey: String): Boolean {
+        val e = sockets[flowKey] ?: return false
+        return !e.closed.get()
+    }
+
+    fun getSocketUid(flowKey: String): Int? =
+        sockets[flowKey]?.takeIf { !it.closed.get() }?.uid
+
     fun forward(
         flowKey: String,
         uid: Int,
@@ -103,15 +113,13 @@ class UdpForwarder(private val service: NetVpnService) {
             return
         }
 
-        tryExecute {
+        val scheduled = tryExecute {
             try {
                 val entry = sockets.computeIfAbsent(flowKey) {
                     val sock = DatagramSocket(null)
                     service.protect(sock)
                     sock.bind(InetSocketAddress(0))
-                    sock.soTimeout = if (destPort == 53) service.dnsTimeoutMs else 45_000
-                    var appliedTos = PriorityTrafficEngine.dscpTrafficClassFor(uid)
-                    if (appliedTos != 0) runCatching { sock.trafficClass = appliedTos }
+                    sock.soTimeout = if (destPort == 53) service.dnsTimeoutMs else UDP_IDLE_TIMEOUT_MS
                     val targetIp = overrideDestIpBytes ?: destIpBytes
                     val addr = InetAddress.getByAddress(targetIp)
                     val created = UdpEntry(flowKey, uid, addr, destPort, sock)
@@ -122,18 +130,25 @@ class UdpForwarder(private val service: NetVpnService) {
                             while (!created.closed.get() && !sock.isClosed && NetVpnService.isRunning) {
                                 val data = created.sendQueue.take()
                                 if (data === UDP_POISON_PILL || created.closed.get()) break
-                                val desiredTos = PriorityTrafficEngine.dscpTrafficClassFor(created.uid)
-                                if (desiredTos != appliedTos) {
-                                    appliedTos = desiredTos
-                                    runCatching { sock.trafficClass = desiredTos }
+                                // UDP لا ينتظر أبداً: إما تمرير فوري أو إسقاط (لا يرتفع Ping الألعاب)
+                                if (!GameModeEngine.allowBackgroundUdpPacket(
+                                        uid = created.uid,
+                                        destPort = created.destPort,
+                                        bytes = data.size,
+                                        isDownload = false
+                                    )
+                                ) {
+                                    continue
                                 }
-                                PriorityTrafficEngine.yieldIfContended(
+                                val prioPass = PriorityTrafficEngine.acquire(
                                     uid = created.uid,
                                     destPort = created.destPort,
                                     bytes = data.size,
+                                    isDownload = false,
                                     isUdp = true,
                                     isCancelled = { created.closed.get() || sock.isClosed || !NetVpnService.isRunning }
                                 )
+                                if (!prioPass) continue
                                 if (created.closed.get() || sock.isClosed) break
                                 val pass = SpeedLimiterEngine.acquireUdp(
                                     uid = created.uid,
@@ -147,6 +162,8 @@ class UdpForwarder(private val service: NetVpnService) {
                                 sock.send(DatagramPacket(data, data.size, created.destAddr, created.destPort))
                                 TrafficHub.updateBytes(flowKey, data.size.toLong(), 0L)
                             }
+                        } catch (_: InterruptedException) {
+                            // إغلاق طبيعي عند إيقاف مجمع الخيوط
                         } catch (e: Exception) {
                             if (!created.closed.get() && NetVpnService.isRunning) {
                                 Log.w("UdpForwarder", "send loop failed for $flowKey: ${e.message}")
@@ -154,24 +171,38 @@ class UdpForwarder(private val service: NetVpnService) {
                         } finally {
                             sockets.remove(flowKey, created)
                             created.close()
+                            TrafficHub.finishConnection(flowKey)
+                            service.onFlowClosed(flowKey)
                         }
                     }
 
                     // خيط الاستقبال (Download) لكل جلسة UDP
                     val recvStarted = sendStarted && tryExecute {
                         val buf = ByteArray(UDP_RECV_BUF_SIZE)
+                        var dnsReplyReceived = false
                         try {
                             while (!created.closed.get() && !sock.isClosed && NetVpnService.isRunning) {
                                 val p = DatagramPacket(buf, buf.size)
                                 sock.receive(p)
                                 if (p.length <= 0) continue
-                                PriorityTrafficEngine.yieldIfContended(
+                                if (!GameModeEngine.allowBackgroundUdpPacket(
+                                        uid = created.uid,
+                                        destPort = created.destPort,
+                                        bytes = p.length,
+                                        isDownload = true
+                                    )
+                                ) {
+                                    continue
+                                }
+                                val prioPass = PriorityTrafficEngine.acquire(
                                     uid = created.uid,
                                     destPort = created.destPort,
                                     bytes = p.length,
+                                    isDownload = true,
                                     isUdp = true,
                                     isCancelled = { created.closed.get() || sock.isClosed || !NetVpnService.isRunning }
                                 )
+                                if (!prioPass) continue
                                 if (created.closed.get() || sock.isClosed) break
                                 val pass = SpeedLimiterEngine.acquireUdp(
                                     uid = created.uid,
@@ -184,6 +215,10 @@ class UdpForwarder(private val service: NetVpnService) {
                                 if (created.closed.get() || sock.isClosed) break
                                 TrafficHub.updateBytes(flowKey, 0L, p.length.toLong())
                                 onReply(buf, p.length)
+                                if (destPort == 53 && !dnsReplyReceived) {
+                                    dnsReplyReceived = true
+                                    runCatching { sock.soTimeout = DNS_POST_REPLY_TIMEOUT_MS }
+                                }
                             }
                         } catch (_: SocketTimeoutException) {
                             // انتهاء مهلة الخمول بشكل طبيعي
@@ -210,24 +245,32 @@ class UdpForwarder(private val service: NetVpnService) {
                 service.onFlowClosed(flowKey)
             }
         }
+        if (!scheduled) {
+            Log.w("UdpForwarder", "UDP worker pool full for $flowKey")
+            TrafficHub.finishConnection(flowKey, "UDP_ERROR: thread pool saturated")
+            service.onFlowClosed(flowKey)
+        }
     }
 
-    fun close(flowKey: String) {
+    fun close(flowKey: String, error: String? = null) {
         sockets.remove(flowKey)?.close()
+        TrafficHub.finishConnection(flowKey, error)
         service.onFlowClosed(flowKey)
     }
 
     fun closeDisallowed(isUidAllowed: (Int) -> Boolean) {
         sockets.entries.forEach { (key, entry) ->
             if (!isUidAllowed(entry.uid)) {
-                close(key)
+                close(key, "BLOCKED_BY_FIREWALL")
             }
         }
     }
 
     fun closeAll() {
+        val keys = sockets.keys.toList()
         sockets.values.forEach { it.close() }
         sockets.clear()
+        keys.forEach { TrafficHub.finishConnection(it) }
         executor.shutdownNow()
     }
 }
@@ -248,7 +291,9 @@ class TcpForwarder(private val service: NetVpnService) {
         private const val MAX_TCP_THREADS = 256
         private const val MAX_WRITE_QUEUE_ITEMS = 256
         private const val MAX_OOO_SEGMENTS = 16
-        private const val TCP_IDLE_TIMEOUT_MS = 120_000
+        private const val TCP_SOCKET_READ_TIMEOUT_MS = 30_000
+        private const val TCP_HALF_CLOSE_TIMEOUT_MS = 25_000L
+        private const val TCP_IDLE_TIMEOUT_MS = 120_000L
         private val POISON_PILL = ByteArray(0)
         private val FIN_MARKER = ByteArray(0)
 
@@ -264,7 +309,8 @@ class TcpForwarder(private val service: NetVpnService) {
         val dstIpStr: String,
         val srcPort: Int,
         val dstPort: Int,
-        initialClientSeq: Long
+        initialClientSeq: Long,
+        val startedAt: Long
     ) {
         val isIpv6: Boolean = dstIp.size == 16
         val maxPayload: Int = run {
@@ -279,6 +325,8 @@ class TcpForwarder(private val service: NetVpnService) {
         val lock = Any()
         @Volatile var established = false
         @Volatile var clientFinReceived = false
+        val clientFinAt = AtomicLong(0L)
+        val lastActiveAt = AtomicLong(startedAt)
         var pendingFinSeq: Long? = null
         val closed = AtomicBoolean(false)
         val writeQueue = ArrayBlockingQueue<ByteArray>(MAX_WRITE_QUEUE_ITEMS)
@@ -344,9 +392,10 @@ class TcpForwarder(private val service: NetVpnService) {
 
         fun currentAdvertisedWindow(): Int {
             if (writeQueue.remainingCapacity() <= 4) return 0
-            val limiterCap = SpeedLimiterEngine.recommendedUploadWindowCap(uid, dstPort)
-            val priorityCap = PriorityTrafficEngine.recommendedUploadWindowCap(uid, dstPort)
-            val cap = minOf(limiterCap, priorityCap).toLong()
+            val cap = minOf(
+                SpeedLimiterEngine.recommendedUploadWindowCap(uid, dstPort),
+                GameModeEngine.recommendedUploadWindowCap(uid, dstPort)
+            ).toLong()
             val queued = queuedBytes.get().coerceAtLeast(0L)
             return (cap - queued).coerceIn(0L, 65535L).toInt()
         }
@@ -368,6 +417,14 @@ class TcpForwarder(private val service: NetVpnService) {
 
     private val sessions = ConcurrentHashMap<String, Session>()
     private val executor = createBoundedIoPool("tcp-io", MAX_TCP_THREADS)
+
+    fun hasSession(flowKey: String): Boolean {
+        val s = sessions[flowKey] ?: return false
+        return !s.closed.get()
+    }
+
+    fun getSessionUid(flowKey: String): Int? =
+        sessions[flowKey]?.takeIf { !it.closed.get() }?.uid
 
     private fun tryExecute(block: () -> Unit): Boolean = try {
         executor.execute(block)
@@ -396,7 +453,11 @@ class TcpForwarder(private val service: NetVpnService) {
                     ),
                     isControl = true
                 )
-                sessions.remove(flowKey)?.closeSocket()
+                val removed = sessions.remove(flowKey)
+                if (removed != null) {
+                    removed.closeSocket()
+                    TrafficHub.finishConnection(flowKey, "BLOCKED_BY_FIREWALL", removed.startedAt)
+                }
                 service.onFlowClosed(flowKey)
                 return
             }
@@ -423,6 +484,7 @@ class TcpForwarder(private val service: NetVpnService) {
                 return
             }
 
+            val now = System.currentTimeMillis()
             val ses = Session(
                 flowKey = flowKey,
                 uid = allowedUid,
@@ -431,7 +493,8 @@ class TcpForwarder(private val service: NetVpnService) {
                 dstIpStr = pkt.destIp,
                 srcPort = pkt.sourcePort,
                 dstPort = pkt.destPort,
-                initialClientSeq = (pkt.tcpSeq + 1L) and 0xFFFFFFFFL
+                initialClientSeq = (pkt.tcpSeq + 1L) and 0xFFFFFFFFL,
+                startedAt = now
             )
             if (sessions.putIfAbsent(flowKey, ses) != null) return
 
@@ -446,7 +509,7 @@ class TcpForwarder(private val service: NetVpnService) {
                 protocol = "TCP",
                 host = pkt.destIp,
                 port = pkt.destPort,
-                now = System.currentTimeMillis(),
+                now = now,
                 domain = cachedDomain,
                 url = initialUrl
             )
@@ -454,7 +517,7 @@ class TcpForwarder(private val service: NetVpnService) {
             if (!tryExecute { connectAndRelay(ses, tun) }) {
                 sessions.remove(flowKey, ses)
                 ses.closeSocket()
-                TrafficHub.finishConnection(flowKey, "CONNECT_ERROR: thread pool saturated")
+                TrafficHub.finishConnection(flowKey, "CONNECT_ERROR: thread pool saturated", ses.startedAt)
                 service.onFlowClosed(flowKey)
                 tun.write(
                     IpPacket.buildTcp(
@@ -488,7 +551,7 @@ class TcpForwarder(private val service: NetVpnService) {
         if (isRst) {
             ses.closeSocket()
             sessions.remove(flowKey, ses)
-            TrafficHub.finishConnection(flowKey)
+            TrafficHub.finishConnection(flowKey, expectedStartedAt = ses.startedAt)
             service.onFlowClosed(flowKey)
             return
         }
@@ -598,6 +661,7 @@ class TcpForwarder(private val service: NetVpnService) {
     private fun completeClientFinLocked(ses: Session) {
         if (ses.clientFinReceived) return
         ses.clientFinReceived = true
+        ses.clientFinAt.set(System.currentTimeMillis())
         ses.pendingFinSeq = null
         ses.clientSeq = (ses.clientSeq + 1L) and 0xFFFFFFFFL
         // نُدرج علامة إغلاق الإرسال (Half-Close) في نهاية الطابور بدلاً من قتل السوكت قبل استلام رد الخادم
@@ -609,7 +673,7 @@ class TcpForwarder(private val service: NetVpnService) {
         val prevWin = ses.lastAdvertisedWindow
         val cap = minOf(
             SpeedLimiterEngine.recommendedUploadWindowCap(ses.uid, ses.dstPort),
-            PriorityTrafficEngine.recommendedUploadWindowCap(ses.uid, ses.dstPort)
+            GameModeEngine.recommendedUploadWindowCap(ses.uid, ses.dstPort)
         )
         if (prevWin < ses.maxPayload && currentWin >= minOf(ses.maxPayload, cap / 2)) {
             synchronized(ses.lock) {
@@ -632,14 +696,19 @@ class TcpForwarder(private val service: NetVpnService) {
 
     private fun connectAndRelay(ses: Session, tun: NetVpnService.TunWriter) {
         var error: String? = null
+        var countedBgSlot = false
         try {
+            val (slotAllowed, counted) = GameModeEngine.tryAcquireBackgroundTcpSlot(ses.uid, ses.dstPort)
+            countedBgSlot = counted
+            if (!slotAllowed) {
+                throw RejectedExecutionException("Game Mode background flow cap")
+            }
             val s = Socket()
             service.protect(s)
             s.tcpNoDelay = true
             s.keepAlive = true
-            s.soTimeout = TCP_IDLE_TIMEOUT_MS
-            var appliedTos = PriorityTrafficEngine.dscpTrafficClassFor(ses.uid)
-            if (appliedTos != 0) runCatching { s.trafficClass = appliedTos }
+            s.soTimeout = TCP_SOCKET_READ_TIMEOUT_MS
+            // لا وسم DSCP لاتصالات TCP: وسمها كان يضعف التطبيق ذا الأولوية على الواي فاي والراوترات
             val connectIp = if (ses.dstPort == 53) {
                 service.redirectedDnsIpFor(ses.dstIp) ?: ses.dstIp
             } else {
@@ -654,6 +723,7 @@ class TcpForwarder(private val service: NetVpnService) {
 
             ses.socket = s
             ses.established = true
+            ses.lastActiveAt.set(System.currentTimeMillis())
 
             // إرسال SYN+ACK إلى التطبيق الآن بعد نجاح الاتصال الحقيقي
             synchronized(ses.lock) {
@@ -688,12 +758,6 @@ class TcpForwarder(private val service: NetVpnService) {
 
                         ses.inspectUploadChunk(chunk)
 
-                        val desiredTos = PriorityTrafficEngine.dscpTrafficClassFor(ses.uid)
-                        if (desiredTos != appliedTos) {
-                            appliedTos = desiredTos
-                            runCatching { s.trafficClass = desiredTos }
-                        }
-
                         var offset = 0
                         while (offset < chunk.size && !ses.closed.get() && !s.isClosed && NetVpnService.isRunning) {
                             val remaining = chunk.size - offset
@@ -704,11 +768,21 @@ class TcpForwarder(private val service: NetVpnService) {
                                 remaining
                             }
 
-                            PriorityTrafficEngine.yieldIfContended(
+                            PriorityTrafficEngine.acquire(
                                 uid = ses.uid,
                                 destPort = ses.dstPort,
                                 bytes = sliceSize,
+                                isDownload = false,
                                 isUdp = false,
+                                isCancelled = { ses.closed.get() || s.isClosed || !NetVpnService.isRunning }
+                            )
+                            if (ses.closed.get() || s.isClosed || !NetVpnService.isRunning) break
+
+                            GameModeEngine.throttleBackgroundTcp(
+                                uid = ses.uid,
+                                destPort = ses.dstPort,
+                                bytes = sliceSize,
+                                isDownload = false,
                                 isCancelled = { ses.closed.get() || s.isClosed || !NetVpnService.isRunning }
                             )
                             if (ses.closed.get() || s.isClosed || !NetVpnService.isRunning) break
@@ -726,6 +800,7 @@ class TcpForwarder(private val service: NetVpnService) {
 
                             out.write(chunk, offset, sliceSize)
                             offset += sliceSize
+                            ses.lastActiveAt.set(System.currentTimeMillis())
                             val remQueued = ses.queuedBytes.addAndGet(-sliceSize.toLong())
                             if (remQueued < 0L) ses.queuedBytes.set(0L)
                             TrafficHub.updateBytes(ses.flowKey, sliceSize.toLong(), 0L)
@@ -740,6 +815,7 @@ class TcpForwarder(private val service: NetVpnService) {
                 } catch (e: Exception) {
                     if (!ses.closed.get()) {
                         Log.w("TcpForwarder", "write error ${ses.flowKey}: ${e.message}")
+                        runCatching { s.close() }
                     }
                 }
             }
@@ -751,27 +827,67 @@ class TcpForwarder(private val service: NetVpnService) {
             // قراءة البيانات من الخادم → كتابة في طابور أولوية الـ TUN بدون نسخ وسيط وبدون إسقاط حزم TCP
             val buf = ByteArray(ses.maxPayload)
             val ins = s.getInputStream()
+            var appliedRcvBuf = 0
             while (!ses.closed.get() && !s.isClosed && NetVpnService.isRunning) {
                 val downLimit = SpeedLimiterEngine.downloadLimitFor(ses.uid, ses.dstPort)
+                // تصغير مخزن الاستقبال عند وجود حد سرعة أو تقييد أولوية نشط:
+                // الخادم يبطئ عبر نافذة TCP بدل تكديس ميجابايتات داخل الهاتف والراوتر (السبب الرئيسي لارتفاع الـ Ping)
+                val limiterRcvBuf = SpeedLimiterEngine.recommendedReceiveBuffer(downLimit)
+                val prioRcvBuf = PriorityTrafficEngine.recommendedReceiveBuffer(ses.uid, ses.dstPort)
+                val gameRcvBuf = GameModeEngine.recommendedReceiveBuffer(ses.uid, ses.dstPort)
+                var desiredRcvBuf = 0
+                if (limiterRcvBuf > 0) desiredRcvBuf = limiterRcvBuf
+                if (prioRcvBuf > 0) desiredRcvBuf = if (desiredRcvBuf > 0) minOf(desiredRcvBuf, prioRcvBuf) else prioRcvBuf
+                if (gameRcvBuf > 0) desiredRcvBuf = if (desiredRcvBuf > 0) minOf(desiredRcvBuf, gameRcvBuf) else gameRcvBuf
+                val shouldUpdateRcvBuf = when {
+                    desiredRcvBuf == appliedRcvBuf -> false
+                    desiredRcvBuf == 0 || appliedRcvBuf == 0 -> true
+                    else -> kotlin.math.abs(desiredRcvBuf - appliedRcvBuf) > appliedRcvBuf / 4
+                }
+                if (shouldUpdateRcvBuf) {
+                    val target = if (desiredRcvBuf > 0) desiredRcvBuf else SpeedLimiterEngine.UNLIMITED_RCVBUF_BYTES
+                    runCatching { s.receiveBufferSize = target }
+                    appliedRcvBuf = desiredRcvBuf
+                }
                 val maxRead = SpeedLimiterEngine.recommendedTcpChunkSize(downLimit, ses.maxPayload)
                 val n = try {
                     ins.read(buf, 0, maxRead)
                 } catch (_: SocketTimeoutException) {
-                    // مهلة خمول طبيعية: إذا أغلق العميل الإرسال أو خمل الاتصال نغلق بنظافة لتحرير الخيط
-                    if (ses.clientFinReceived || !NetVpnService.isRunning) break else continue
+                    val now = System.currentTimeMillis()
+                    val idleMs = now - ses.lastActiveAt.get()
+                    val finAt = ses.clientFinAt.get()
+                    // إغلاق نظيف عند إيقاف VPN أو انتهاء مهلة Half-Close أو خمول الاتصال بالكامل
+                    if (!NetVpnService.isRunning ||
+                        (ses.clientFinReceived && finAt > 0L && now - finAt >= TCP_HALF_CLOSE_TIMEOUT_MS) ||
+                        idleMs >= TCP_IDLE_TIMEOUT_MS
+                    ) {
+                        break
+                    }
+                    continue
                 }
                 if (n < 0) break
                 if (n == 0) continue
+                ses.lastActiveAt.set(System.currentTimeMillis())
 
                 if (ses.dstPort == 53 && n > 14) {
                     ConnectionInspector.recordDnsResponse(buf.copyOfRange(2, n), n - 2)
                 }
 
-                PriorityTrafficEngine.yieldIfContended(
+                PriorityTrafficEngine.acquire(
                     uid = ses.uid,
                     destPort = ses.dstPort,
                     bytes = n,
+                    isDownload = true,
                     isUdp = false,
+                    isCancelled = { ses.closed.get() || s.isClosed || !NetVpnService.isRunning }
+                )
+                if (ses.closed.get() || s.isClosed || !NetVpnService.isRunning) break
+
+                GameModeEngine.throttleBackgroundTcp(
+                    uid = ses.uid,
+                    destPort = ses.dstPort,
+                    bytes = n,
+                    isDownload = true,
                     isCancelled = { ses.closed.get() || s.isClosed || !NetVpnService.isRunning }
                 )
                 if (ses.closed.get() || s.isClosed || !NetVpnService.isRunning) break
@@ -849,9 +965,10 @@ class TcpForwarder(private val service: NetVpnService) {
                 }
             }
         } finally {
+            GameModeEngine.releaseBackgroundTcpSlot(countedBgSlot)
             ses.closeSocket()
             sessions.remove(ses.flowKey, ses)
-            TrafficHub.finishConnection(ses.flowKey, error)
+            TrafficHub.finishConnection(ses.flowKey, error, ses.startedAt)
             service.onFlowClosed(ses.flowKey)
         }
     }
@@ -878,15 +995,19 @@ class TcpForwarder(private val service: NetVpnService) {
                 }
                 ses.closeSocket()
                 sessions.remove(key, ses)
-                TrafficHub.finishConnection(key, "BLOCKED_BY_FIREWALL")
+                TrafficHub.finishConnection(key, "BLOCKED_BY_FIREWALL", ses.startedAt)
                 service.onFlowClosed(key)
             }
         }
     }
 
     fun closeAll() {
-        sessions.values.forEach { it.closeSocket() }
+        val snapshot = sessions.values.toList()
         sessions.clear()
+        snapshot.forEach { ses ->
+            ses.closeSocket()
+            TrafficHub.finishConnection(ses.flowKey, expectedStartedAt = ses.startedAt)
+        }
         executor.shutdownNow()
     }
 }

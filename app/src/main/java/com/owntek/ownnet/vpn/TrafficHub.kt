@@ -47,6 +47,8 @@ object TrafficHub {
     private const val MAX_LIVE_ENTRIES = 300
     private const val UI_PUBLISH_INTERVAL_MS = 350L
     private const val DB_PERSIST_INTERVAL_MS = 15_000L
+    private const val RECONCILE_INTERVAL_MS = 1_000L
+    private const val STALE_ACTIVE_GRACE_MS = 3_000L
 
     private class MutableEntry(
         val flowKey: String,
@@ -71,24 +73,28 @@ object TrafficHub {
         @Volatile var httpMethod: String? = initialHttpMethod
         val dbDirty = AtomicBoolean(true)
 
-        fun toSnapshot(): LiveConnection = LiveConnection(
-            flowKey = flowKey,
-            uid = uid,
-            packageName = packageName,
-            appName = appName,
-            protocol = protocol,
-            host = host,
-            port = port,
-            startedAt = startedAt,
-            lastActiveAt = lastActiveAt.get(),
-            bytesUp = bytesUp.get(),
-            bytesDown = bytesDown.get(),
-            state = state,
-            error = error,
-            domain = domain,
-            url = url,
-            httpMethod = httpMethod
-        )
+        fun toSnapshot(): LiveConnection {
+            val s = state
+            val err = error
+            return LiveConnection(
+                flowKey = flowKey,
+                uid = uid,
+                packageName = packageName,
+                appName = appName,
+                protocol = protocol,
+                host = host,
+                port = port,
+                startedAt = startedAt,
+                lastActiveAt = lastActiveAt.get(),
+                bytesUp = bytesUp.get(),
+                bytesDown = bytesDown.get(),
+                state = s,
+                error = err,
+                domain = domain,
+                url = url,
+                httpMethod = httpMethod
+            )
+        }
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -112,6 +118,11 @@ object TrafficHub {
     @Volatile private var appCtx: Context? = null
     @Volatile private var publishJob: Job? = null
     @Volatile private var persistJob: Job? = null
+    @Volatile private var activeFlowChecker: ((String) -> Boolean)? = null
+
+    fun setActiveFlowChecker(checker: ((String) -> Boolean)?) {
+        activeFlowChecker = checker
+    }
 
     fun init(ctx: Context) {
         appCtx = ctx.applicationContext
@@ -124,8 +135,10 @@ object TrafficHub {
         startBackgroundWorkers()
     }
 
-    /** يوقف الحلقات الدورية فور إيقاف VPN مع حفظ أخير ونشر آخر حالة للواجهة. */
+    /** يوقف الحلقات الدورية فور إيقاف VPN مع إنهاء جميع الاتصالات النشطة ونشر آخر حالة للواجهة. */
     fun onVpnStopped() {
+        activeFlowChecker = null
+        finishAllActive()
         publishSnapshotNow()
         persistNow(prune = true)
         publishJob?.cancel()
@@ -137,8 +150,14 @@ object TrafficHub {
     private fun startBackgroundWorkers() {
         if (publishJob?.isActive != true) {
             publishJob = scope.launch {
+                var lastReconcileAt = 0L
                 while (isActive) {
                     delay(UI_PUBLISH_INTERVAL_MS)
+                    val now = System.currentTimeMillis()
+                    if (now - lastReconcileAt >= RECONCILE_INTERVAL_MS) {
+                        lastReconcileAt = now
+                        reconcileStaleActiveEntries(now)
+                    }
                     if (uiDirty.compareAndSet(true, false)) {
                         publishSnapshotNow()
                     }
@@ -247,13 +266,78 @@ object TrafficHub {
         uiDirty.set(true)
     }
 
-    fun finishConnection(flowKey: String, error: String? = null) {
+    fun finishConnection(flowKey: String, error: String? = null, expectedStartedAt: Long? = null) {
         val e = entries[flowKey] ?: return
-        e.state = if (error == null) "FINISHED" else "ERROR"
-        e.error = error
-        e.lastActiveAt.set(System.currentTimeMillis())
-        e.dbDirty.set(true)
-        uiDirty.set(true)
+        val changed = synchronized(e) {
+            if (e.state != "ACTIVE") {
+                false
+            } else if (expectedStartedAt != null && e.startedAt != expectedStartedAt) {
+                false
+            } else {
+                e.error = error
+                e.state = if (error == null) "FINISHED" else "ERROR"
+                e.lastActiveAt.set(System.currentTimeMillis())
+                e.dbDirty.set(true)
+                true
+            }
+        }
+        if (changed) {
+            uiDirty.set(true)
+        }
+    }
+
+    /** ينهي جميع الاتصالات التي ما زالت في حالة ACTIVE (عند إيقاف VPN أو إعادة تهيئة النفق). */
+    fun finishAllActive(now: Long = System.currentTimeMillis()) {
+        var anyChanged = false
+        for (e in entries.values) {
+            if (e.state != "ACTIVE") continue
+            val changed = synchronized(e) {
+                if (e.state != "ACTIVE") {
+                    false
+                } else {
+                    e.state = "FINISHED"
+                    e.lastActiveAt.set(now)
+                    e.dbDirty.set(true)
+                    true
+                }
+            }
+            if (changed) anyChanged = true
+        }
+        if (anyChanged) {
+            uiDirty.set(true)
+        }
+    }
+
+    /**
+     * يتحقق دورياً من أن كل اتصال معروض كـ ACTIVE ما زال له جلسة/سوكت حي فعلاً في الـ Forwarders،
+     * ويحوّل الاتصالات المنتهية أو المتوقفة إلى FINISHED لمنع بقائها نشطة للأبد.
+     */
+    private fun reconcileStaleActiveEntries(now: Long) {
+        if (!NetVpnService.isRunning) {
+            finishAllActive(now)
+            return
+        }
+        val checker = activeFlowChecker ?: return
+        var anyChanged = false
+        for (e in entries.values) {
+            if (e.state != "ACTIVE") continue
+            if (now - e.startedAt < STALE_ACTIVE_GRACE_MS) continue
+            if (now - e.lastActiveAt.get() < STALE_ACTIVE_GRACE_MS) continue
+            if (checker(e.flowKey)) continue
+            val changed = synchronized(e) {
+                if (e.state != "ACTIVE") {
+                    false
+                } else {
+                    e.state = "FINISHED"
+                    e.dbDirty.set(true)
+                    true
+                }
+            }
+            if (changed) anyChanged = true
+        }
+        if (anyChanged) {
+            uiDirty.set(true)
+        }
     }
 
     private fun trimEntries() {

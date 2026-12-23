@@ -17,12 +17,15 @@ import androidx.compose.material3.Surface
 import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
+import com.owntek.ownnet.data.GameModeRepository
 import com.owntek.ownnet.data.SettingsRepository
 import com.owntek.ownnet.speed.SpeedNotificationService
 import com.owntek.ownnet.ui.InstalledAppsStore
 import com.owntek.ownnet.ui.MainNav
 import com.owntek.ownnet.ui.theme.OwnNetTheme
 import com.owntek.ownnet.util.ArabicLocale
+import com.owntek.ownnet.vpn.GameModeNotificationManager
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import java.util.Locale
@@ -34,7 +37,10 @@ class MainActivity : ComponentActivity() {
         const val EXTRA_AUTO_START_SPEED = "com.owntek.ownnet.EXTRA_AUTO_START_SPEED"
         const val EXTRA_AUTO_START_PROFILE_ID = "com.owntek.ownnet.EXTRA_AUTO_START_PROFILE_ID"
         const val EXTRA_AUTO_ENABLE_FIREWALL = "com.owntek.ownnet.EXTRA_AUTO_ENABLE_FIREWALL"
+        const val EXTRA_OPEN_ROUTE = "com.owntek.ownnet.EXTRA_OPEN_ROUTE"
     }
+
+    private val requestedRoute = MutableStateFlow<String?>(null)
 
     private var pendingStartVpn = false
     private var pendingProfileId: Long = -1L
@@ -53,6 +59,7 @@ class MainActivity : ComponentActivity() {
         if (shouldStart) {
             startVpn(profId, enableFw)
         }
+        GameModeNotificationManager.sync(this)
         requestNotificationPermissionIfNeeded()
     }
     private val notifPermission = registerForActivityResult(
@@ -62,6 +69,9 @@ class MainActivity : ComponentActivity() {
         pendingStartSpeed = false
         if (shouldStart) {
             startSpeedMonitor()
+        }
+        if (granted) {
+            GameModeNotificationManager.sync(this)
         }
     }
 
@@ -77,7 +87,10 @@ class MainActivity : ComponentActivity() {
         setContent {
             OwnNetTheme {
                 Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-                    MainNav()
+                    MainNav(
+                        requestedRoute = requestedRoute,
+                        onRouteConsumed = { requestedRoute.value = null }
+                    )
                 }
             }
         }
@@ -97,6 +110,9 @@ class MainActivity : ComponentActivity() {
                     startSpeedMonitor()
                 }
             }
+            if (hasNotifPerm && GameModeRepository.load(this@MainActivity).showNotification) {
+                GameModeNotificationManager.sync(this@MainActivity)
+            }
         }
     }
 
@@ -111,10 +127,16 @@ class MainActivity : ComponentActivity() {
         val autoStartSpeed = launchIntent?.getBooleanExtra(EXTRA_AUTO_START_SPEED, false) == true
         val autoProfileId = launchIntent?.getLongExtra(EXTRA_AUTO_START_PROFILE_ID, -1L) ?: -1L
         val autoEnableFirewall = launchIntent?.getBooleanExtra(EXTRA_AUTO_ENABLE_FIREWALL, false) == true
+        val openRoute = launchIntent?.getStringExtra(EXTRA_OPEN_ROUTE)
         launchIntent?.removeExtra(EXTRA_AUTO_START_VPN)
         launchIntent?.removeExtra(EXTRA_AUTO_START_SPEED)
         launchIntent?.removeExtra(EXTRA_AUTO_START_PROFILE_ID)
         launchIntent?.removeExtra(EXTRA_AUTO_ENABLE_FIREWALL)
+        launchIntent?.removeExtra(EXTRA_OPEN_ROUTE)
+
+        if (!openRoute.isNullOrBlank()) {
+            requestedRoute.value = openRoute
+        }
 
         if (autoStartSpeed) {
             pendingStartSpeed = true

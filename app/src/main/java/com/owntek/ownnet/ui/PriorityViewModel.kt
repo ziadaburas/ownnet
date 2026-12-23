@@ -13,6 +13,7 @@ import com.owntek.ownnet.data.PrioritySettings
 import com.owntek.ownnet.vpn.NetVpnService
 import com.owntek.ownnet.vpn.PriorityTrafficEngine
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -82,11 +83,15 @@ class PriorityViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private var applyJob: Job? = null
+
     private fun updateAndApply(transform: (PrioritySettings) -> PrioritySettings) {
         val ctx = getApplication<Application>()
-        val next = PriorityRepository.update(ctx, transform)
-        viewModelScope.launch(Dispatchers.IO) {
-            PriorityTrafficEngine.applySettings(ctx, next)
+        PriorityRepository.update(ctx, transform)
+        applyJob?.cancel()
+        applyJob = viewModelScope.launch(Dispatchers.IO) {
+            // نقرأ دائماً أحدث نسخة محفوظة حتى لا تطغى عملية قديمة على تعديل أحدث عند النقر السريع
+            PriorityTrafficEngine.applySettings(ctx, PriorityRepository.load(ctx))
         }
     }
 

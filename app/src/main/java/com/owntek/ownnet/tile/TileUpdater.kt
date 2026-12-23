@@ -13,13 +13,19 @@ object TileUpdater {
 
     private const val VPN_TILE_CLASS = "com.owntek.ownnet.tile.VpnTileService"
     private const val SPEED_TILE_CLASS = "com.owntek.ownnet.tile.SpeedTileService"
+    private const val GAME_TILE_CLASS = "com.owntek.ownnet.tile.GameModeTileService"
 
     fun requestVpnTileUpdate(context: Context) {
         requestTileUpdate(context, VPN_TILE_CLASS)
     }
 
+    fun requestGameTileUpdate(context: Context) {
+        requestTileUpdate(context, GAME_TILE_CLASS)
+    }
+
     fun requestAllVpnTilesUpdate(context: Context) {
         requestTileUpdate(context, VPN_TILE_CLASS)
+        requestTileUpdate(context, GAME_TILE_CLASS)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             for (slot in ProfileTileManager.assignedSlots(context)) {
                 requestTileUpdate(context, ProfileTileManager.slotClassName(slot))

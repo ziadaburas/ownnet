@@ -16,17 +16,22 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import com.owntek.ownnet.MainActivity
 import com.owntek.ownnet.data.AppDatabase
+import com.owntek.ownnet.data.GameIsolationMode
+import com.owntek.ownnet.data.GameModeRepository
 import com.owntek.ownnet.data.NetworkConfig
 import com.owntek.ownnet.data.NetworkConfigRepository
 import com.owntek.ownnet.data.SettingsRepository
 import com.owntek.ownnet.tile.TileUpdater
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -34,7 +39,13 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.net.Inet4Address
 import java.net.Inet6Address
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 class NetVpnService : VpnService() {
 
@@ -48,6 +59,9 @@ class NetVpnService : VpnService() {
         const val EXTRA_DISABLE_FIREWALL = "com.owntek.ownnet.EXTRA_DISABLE_FIREWALL"
         const val CHANNEL_ID = "ownnet_channel"
         const val NOTIF_ID = 1001
+        private const val UID_CACHE_MAX_SIZE = 8192
+        private const val POSITIVE_UID_CACHE_TTL_MS = 10_000L
+        private const val NEGATIVE_UID_CACHE_TTL_MS = 2_000L
 
         private val _isRunning = MutableStateFlow(false)
         val isRunningFlow: StateFlow<Boolean> = _isRunning
@@ -68,11 +82,13 @@ class NetVpnService : VpnService() {
     }
 
     @Volatile var tunOutput: TunWriter? = null
-    private var priorityTunWriter: PriorityTunWriter? = null
+    private var directTunWriter: DirectTunWriter? = null
     @Volatile private var tun: ParcelFileDescriptor? = null
     private var tcpForwarder: TcpForwarder? = null
     private var udpForwarder: UdpForwarder? = null
     private var tunReaderThread: Thread? = null
+    private var autoGameJob: Job? = null
+    @Volatile private var autoActivatedByWatcher = false
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val lifecycleMutex = Mutex()
 
@@ -97,9 +113,55 @@ class NetVpnService : VpnService() {
         return if (origDstBytes.size == 16) customDnsV6Bytes else customDnsV4Bytes
     }
 
+    private data class CachedUid(
+        val uid: Int,
+        val cachedAtMs: Long
+    )
+
+    /**
+     * مجمع خيوط مجزأ حسب flowKey (Striped Executor) لحل UID للتدفقات الجديدة خارج خيط قراءة TUN
+     * مع الحفاظ التام على ترتيب الحزم داخل كل تدفق ومنع حجب التطبيقات المسموحة بسبب إعادة محاولات المحظورة.
+     */
+    private class StripedFlowExecutor(private val laneCount: Int = 4) {
+        private val counter = AtomicInteger(1)
+        private val factory = ThreadFactory { r ->
+            Thread(r, "tun-flow-${counter.getAndIncrement()}").apply { isDaemon = true }
+        }
+        private val lanes = Array(laneCount) {
+            ThreadPoolExecutor(
+                1,
+                1,
+                0L,
+                TimeUnit.MILLISECONDS,
+                ArrayBlockingQueue(512),
+                factory
+            )
+        }
+
+        fun submit(flowKey: String, task: Runnable): Boolean {
+            val idx = (flowKey.hashCode() and 0x7FFFFFFF) % laneCount
+            return try {
+                lanes[idx].execute(task)
+                true
+            } catch (_: RejectedExecutionException) {
+                false
+            }
+        }
+
+        fun shutdownNow() {
+            for (lane in lanes) {
+                lane.shutdownNow()
+            }
+        }
+    }
+
     private val appNameCache = ConcurrentHashMap<Int, String>()
     private val pkgNameCache = ConcurrentHashMap<Int, String>()
-    private val uidCache = ConcurrentHashMap<String, Int>()
+    private val uidCache = ConcurrentHashMap<String, CachedUid>()
+    private val uidCacheTrimLock = Any()
+    private val resolvingTcpFlows = ConcurrentHashMap<String, Boolean>()
+    private val resolvingUdpCounts = ConcurrentHashMap<String, Int>()
+    @Volatile private var flowExecutor: StripedFlowExecutor? = null
 
     fun packageNameFor(uid: Int): String {
         if (uid <= 0) return "system"
@@ -133,6 +195,10 @@ class NetVpnService : VpnService() {
         if (cfg.customDnsEnabled && cfg.blockDotPort853 && destPort == 853) {
             return null
         }
+        // فحص وضع الألعاب (في وضع العزل الكامل يحظر غير الألعاب ويسمح لـ DNS فقط)
+        if (!GameModeEngine.isTcpAllowed(uid, destPort)) {
+            return null
+        }
         if (!whitelistMode) return uid.coerceAtLeast(0)
         // السماح لحل أسماء النطاقات (DNS) من خدمة النظام (netd/dns) حسب إعداد المستخدم
         if (cfg.allowSystemDnsThroughFirewall && destPort == 53 && uid < Process.FIRST_APPLICATION_UID) {
@@ -146,6 +212,7 @@ class NetVpnService : VpnService() {
 
     private fun isUidCurrentlyAllowed(uid: Int): Boolean {
         if (legacyBlockingTunnel) return false
+        if (!GameModeEngine.isUidAllowedToStayOpen(uid)) return false
         if (!whitelistMode) return true
         if (uid in 0 until Process.FIRST_APPLICATION_UID) return true
         if (uid < 0) return false
@@ -264,6 +331,9 @@ class NetVpnService : VpnService() {
         }
         SpeedLimiterEngine.reloadFromRepository(this)
         PriorityTrafficEngine.reloadFromRepository(this)
+        GameModeEngine.reloadFromRepository(this)
+        GameModeNotificationManager.sync(this)
+        syncAutoGameWatcher()
         val settings = runCatching { SettingsRepository(this).settings.first() }.getOrNull()
         if (settings != null && !settings.firewallEnabled) {
             whitelistMode = false
@@ -375,10 +445,23 @@ class NetVpnService : VpnService() {
             }
         }
 
-        // على Android 5–9 مع تفعيل جدار الحماية: نوجّه التطبيقات المحظورة فقط للنفق لحظرها بدقة 100%
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q && whitelistMode) {
+        val gameCfg = GameModeRepository.load(this)
+        GameModeEngine.resetFlowCounters()
+        GameModeEngine.applySettings(this, gameCfg)
+        val strictGameOnLegacy = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
+            gameCfg.enabled && gameCfg.isolationMode == GameIsolationMode.STRICT_BLOCK
+
+        // على Android 5–9 مع تفعيل جدار الحماية أو وضع الألعاب بالعزل الكامل: نوجّه المحظورين فقط للنفق لحظرهم بدقة 100%
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q && (whitelistMode || strictGameOnLegacy)) {
             legacyBlockingTunnel = true
-            val allowedPkgs = allowedPackages + packageName
+            val allowedPkgs = when {
+                whitelistMode && strictGameOnLegacy ->
+                    (allowedPackages.intersect(gameCfg.selectedGames)) + packageName
+                strictGameOnLegacy ->
+                    gameCfg.selectedGames + packageName
+                else ->
+                    allowedPackages + packageName
+            }
             val installed = runCatching { packageManager.getInstalledPackages(0) }.getOrDefault(emptyList())
             var addedAnyBlocked = false
             for (pi in installed) {
@@ -397,6 +480,16 @@ class NetVpnService : VpnService() {
             legacyBlockingTunnel = false
             // استثناء التطبيق نفسه لتجنب حلقة توجيه ذاتية
             runCatching { builder.addDisallowedApplication(packageName) }
+            // وضع الألعاب: إخراج الألعاب المختارة عبر مسار النواة المباشر بصفر تأخير VPN وحجم MTU كامل بدون تجزئة
+            if (gameCfg.enabled) {
+                for (gamePkg in gameCfg.selectedGames) {
+                    if (gamePkg == packageName) continue
+                    val allowedByFirewall = !whitelistMode || gamePkg in allowedPackages
+                    if (allowedByFirewall) {
+                        runCatching { builder.addDisallowedApplication(gamePkg) }
+                    }
+                }
+            }
         }
 
         val establishedTun = try {
@@ -416,17 +509,25 @@ class NetVpnService : VpnService() {
         tun = establishedTun
         val tcp = TcpForwarder(this)
         val udp = UdpForwarder(this)
+        val resolverPool = StripedFlowExecutor()
         tcpForwarder = tcp
         udpForwarder = udp
+        flowExecutor = resolverPool
         isRunning = true
+        WifiLowLatencyController.setEnabled(this, gameCfg.enabled && gameCfg.lowLatencyWifi)
+        GameModeNotificationManager.sync(this)
+        syncAutoGameWatcher()
+        TrafficHub.setActiveFlowChecker { flowKey ->
+            tcp.hasSession(flowKey) || udp.hasSocket(flowKey)
+        }
         TrafficHub.onVpnStarted(this)
         TileUpdater.requestAllVpnTilesUpdate(this)
 
         val reader = Thread({
             val input = FileInputStream(establishedTun.fileDescriptor)
             val output = FileOutputStream(establishedTun.fileDescriptor)
-            val writer = PriorityTunWriter(output)
-            priorityTunWriter = writer
+            val writer = DirectTunWriter(output)
+            directTunWriter = writer
             tunOutput = writer
             val buf = ByteArray(65535)
             try {
@@ -437,101 +538,236 @@ class NetVpnService : VpnService() {
 
                     if (pkt.protocol == 6) {
                         val flowKey = "tcp:${pkt.sourceIp}:${pkt.sourcePort}:${pkt.destIp}:${pkt.destPort}"
-                        val uid = resolveUidCached(
-                            flowKey, 6, pkt.srcIpBytes, pkt.sourcePort, pkt.dstIpBytes, pkt.destPort
-                        )
-                        val allowedUid = isAllowed(uid, pkt.destPort)
-                        tcp.handle(pkt, flowKey, allowedUid)
-                        if ((pkt.tcpFlags and IpPacket.FLAG_RST) != 0) {
-                            uidCache.remove(flowKey)
+                        val existingUid = tcp.getSessionUid(flowKey)
+                        if (existingUid != null) {
+                            val allowedUid = isAllowed(existingUid, pkt.destPort)
+                            tcp.handle(pkt, flowKey, allowedUid)
+                            if ((pkt.tcpFlags and IpPacket.FLAG_RST) != 0) {
+                                uidCache.remove(flowKey)
+                            }
+                            continue
+                        }
+
+                        val f = pkt.tcpFlags
+                        val isSyn = (f and IpPacket.FLAG_SYN != 0) && (f and IpPacket.FLAG_ACK == 0)
+                        if (!isSyn) {
+                            tcp.handle(pkt, flowKey, null)
+                            if ((f and IpPacket.FLAG_RST) != 0) {
+                                uidCache.remove(flowKey)
+                            }
+                            continue
+                        }
+
+                        val cachedUid = lookupUidCacheOnly(flowKey)
+                        if (cachedUid != null || legacyBlockingTunnel) {
+                            val allowedUid = isAllowed(cachedUid ?: -1, pkt.destPort)
+                            tcp.handle(pkt, flowKey, allowedUid)
+                            continue
+                        }
+
+                        if (resolvingTcpFlows.putIfAbsent(flowKey, true) == null) {
+                            val submitted = resolverPool.submit(flowKey) {
+                                try {
+                                    if (!isRunning || tcpForwarder !== tcp) return@submit
+                                    val uid = resolveUidCached(
+                                        flowKey, 6, pkt.srcIpBytes, pkt.sourcePort, pkt.dstIpBytes, pkt.destPort
+                                    )
+                                    val allowedUid = isAllowed(uid, pkt.destPort)
+                                    tcp.handle(pkt, flowKey, allowedUid)
+                                } finally {
+                                    resolvingTcpFlows.remove(flowKey)
+                                }
+                            }
+                            if (!submitted) {
+                                resolvingTcpFlows.remove(flowKey)
+                            }
                         }
                     } else if (pkt.protocol == 17) {
                         val flowKey = "udp:${pkt.sourceIp}:${pkt.sourcePort}:${pkt.destIp}:${pkt.destPort}"
-                        val uid = resolveUidCached(
-                            flowKey, 17, pkt.srcIpBytes, pkt.sourcePort, pkt.dstIpBytes, pkt.destPort
-                        )
-                        val allowedUid = isAllowed(uid, pkt.destPort)
-                        if (allowedUid == null) {
+                        if (resolvingUdpCounts.containsKey(flowKey)) {
+                            enqueueUdpOnResolverPool(resolverPool, udp, pkt, flowKey)
                             continue
                         }
-                        val srcBytes = pkt.srcIpBytes
-                        val dstBytes = pkt.dstIpBytes
-                        val srcPort = pkt.sourcePort
-                        val dstPort = pkt.destPort
-                        val isDns = (dstPort == 53)
-                        if (!TrafficHub.isConnectionActive(flowKey)) {
-                            val resolvedDomain = if (isDns) {
-                                ConnectionInspector.extractDnsQueryDomain(pkt.payload, pkt.payload.size)
-                            } else {
-                                ConnectionInspector.lookupDomain(pkt.destIp)
+
+                        val activeUid = udp.getSocketUid(flowKey)
+                        if (activeUid != null) {
+                            val allowedUid = isAllowed(activeUid, pkt.destPort)
+                            if (allowedUid != null) {
+                                handleAllowedUdp(udp, pkt, flowKey, allowedUid)
                             }
-                            val initialUrl = ConnectionInspector.buildDefaultUrl(
-                                protocol = "UDP",
-                                domain = resolvedDomain,
-                                ip = pkt.destIp,
-                                port = dstPort
-                            )
-                            TrafficHub.startConnection(
-                                flowKey = flowKey,
-                                uid = allowedUid,
-                                packageName = packageNameFor(allowedUid),
-                                appName = appNameFor(allowedUid),
-                                protocol = "UDP",
-                                host = pkt.destIp,
-                                port = dstPort,
-                                now = System.currentTimeMillis(),
-                                domain = resolvedDomain,
-                                url = initialUrl
-                            )
+                            continue
                         }
-                        val redirectDnsIp = if (isDns) redirectedDnsIpFor(dstBytes) else null
-                        udp.forward(
-                            flowKey = flowKey,
-                            uid = allowedUid,
-                            destIpBytes = dstBytes,
-                            destPort = dstPort,
-                            payload = pkt.payload,
-                            overrideDestIpBytes = redirectDnsIp
-                        ) { replyBuf, replyLen ->
-                            if (isDns) {
-                                ConnectionInspector.recordDnsResponse(replyBuf, replyLen)
+
+                        val cachedUid = lookupUidCacheOnly(flowKey)
+                        if (cachedUid != null || legacyBlockingTunnel) {
+                            val allowedUid = isAllowed(cachedUid ?: -1, pkt.destPort)
+                            if (allowedUid != null) {
+                                handleAllowedUdp(udp, pkt, flowKey, allowedUid)
                             }
-                            val prio = PriorityTrafficEngine.priorityFor(allowedUid)
-                            val packets = IpPacket.buildUdpPackets(
-                                srcIp = dstBytes,
-                                dstIp = srcBytes,
-                                srcPort = dstPort,
-                                dstPort = srcPort,
-                                payload = replyBuf,
-                                payloadOffset = 0,
-                                payloadLen = replyLen
-                            )
-                            val currentOut = tunOutput ?: return@forward
-                            val prioritizeDns = isDns && shouldPrioritizeDns()
-                            for (i in 0 until packets.size) {
-                                currentOut.write(
-                                    b = packets[i],
-                                    priority = prio,
-                                    isControl = prioritizeDns,
-                                    droppable = !isDns
-                                )
-                            }
+                            continue
                         }
+
+                        enqueueUdpOnResolverPool(resolverPool, udp, pkt, flowKey)
                     }
                 }
             } catch (e: Exception) {
                 if (isRunning) Log.e("NetVpn", "tun loop error", e)
             } finally {
+                resolverPool.shutdownNow()
+                if (flowExecutor === resolverPool) flowExecutor = null
+                resolvingTcpFlows.clear()
+                resolvingUdpCounts.clear()
                 tcp.closeAll()
                 udp.closeAll()
                 writer.close()
-                if (priorityTunWriter === writer) priorityTunWriter = null
+                if (directTunWriter === writer) directTunWriter = null
                 if (tunOutput === writer) tunOutput = null
                 uidCache.clear()
             }
         }, "tun-reader").apply { isDaemon = false }
         tunReaderThread = reader
         reader.start()
+    }
+
+    private fun enqueueUdpOnResolverPool(
+        resolverPool: StripedFlowExecutor,
+        udp: UdpForwarder,
+        pkt: IpPacket,
+        flowKey: String
+    ) {
+        resolvingUdpCounts.compute(flowKey) { _, v -> (v ?: 0) + 1 }
+        val submitted = resolverPool.submit(flowKey) {
+            try {
+                if (!isRunning || udpForwarder !== udp) return@submit
+                val uid = udp.getSocketUid(flowKey) ?: resolveUidCached(
+                    flowKey, 17, pkt.srcIpBytes, pkt.sourcePort, pkt.dstIpBytes, pkt.destPort
+                )
+                val allowedUid = isAllowed(uid, pkt.destPort) ?: return@submit
+                handleAllowedUdp(udp, pkt, flowKey, allowedUid)
+            } finally {
+                resolvingUdpCounts.compute(flowKey) { _, v ->
+                    if (v == null || v <= 1) null else v - 1
+                }
+            }
+        }
+        if (!submitted) {
+            resolvingUdpCounts.compute(flowKey) { _, v ->
+                if (v == null || v <= 1) null else v - 1
+            }
+        }
+    }
+
+    private fun handleAllowedUdp(
+        udp: UdpForwarder,
+        pkt: IpPacket,
+        flowKey: String,
+        allowedUid: Int
+    ) {
+        val srcBytes = pkt.srcIpBytes
+        val dstBytes = pkt.dstIpBytes
+        val srcPort = pkt.sourcePort
+        val dstPort = pkt.destPort
+        if (!GameModeEngine.isUdpAllowed(allowedUid, dstPort)) {
+            return
+        }
+        val isDns = (dstPort == 53)
+        if (!TrafficHub.isConnectionActive(flowKey)) {
+            val resolvedDomain = if (isDns) {
+                ConnectionInspector.extractDnsQueryDomain(pkt.payload, pkt.payload.size)
+            } else {
+                ConnectionInspector.lookupDomain(pkt.destIp)
+            }
+            val initialUrl = ConnectionInspector.buildDefaultUrl(
+                protocol = "UDP",
+                domain = resolvedDomain,
+                ip = pkt.destIp,
+                port = dstPort
+            )
+            TrafficHub.startConnection(
+                flowKey = flowKey,
+                uid = allowedUid,
+                packageName = packageNameFor(allowedUid),
+                appName = appNameFor(allowedUid),
+                protocol = "UDP",
+                host = pkt.destIp,
+                port = dstPort,
+                now = System.currentTimeMillis(),
+                domain = resolvedDomain,
+                url = initialUrl
+            )
+        }
+        val redirectDnsIp = if (isDns) redirectedDnsIpFor(dstBytes) else null
+        udp.forward(
+            flowKey = flowKey,
+            uid = allowedUid,
+            destIpBytes = dstBytes,
+            destPort = dstPort,
+            payload = pkt.payload,
+            overrideDestIpBytes = redirectDnsIp
+        ) { replyBuf, replyLen ->
+            if (isDns) {
+                ConnectionInspector.recordDnsResponse(replyBuf, replyLen)
+            }
+            val prio = PriorityTrafficEngine.priorityFor(allowedUid)
+            val packets = IpPacket.buildUdpPackets(
+                srcIp = dstBytes,
+                dstIp = srcBytes,
+                srcPort = dstPort,
+                dstPort = srcPort,
+                payload = replyBuf,
+                payloadOffset = 0,
+                payloadLen = replyLen
+            )
+            val currentOut = tunOutput ?: return@forward
+            val prioritizeDns = isDns && shouldPrioritizeDns()
+            for (i in 0 until packets.size) {
+                currentOut.write(
+                    b = packets[i],
+                    priority = prio,
+                    isControl = prioritizeDns,
+                    droppable = !isDns
+                )
+            }
+        }
+    }
+
+    private fun lookupUidCacheOnly(
+        flowKey: String,
+        now: Long = System.currentTimeMillis()
+    ): Int? {
+        val entry = uidCache[flowKey] ?: return null
+        val ttl = if (entry.uid < 0) NEGATIVE_UID_CACHE_TTL_MS else POSITIVE_UID_CACHE_TTL_MS
+        if (now - entry.cachedAtMs > ttl) {
+            uidCache.remove(flowKey, entry)
+            return null
+        }
+        return entry.uid
+    }
+
+    private fun trimUidCacheIfNeeded(now: Long) {
+        if (uidCache.size < UID_CACHE_MAX_SIZE) return
+        synchronized(uidCacheTrimLock) {
+            if (uidCache.size < UID_CACHE_MAX_SIZE) return
+            val targetRemove = UID_CACHE_MAX_SIZE / 4
+            var removed = 0
+            val it = uidCache.entries.iterator()
+            while (it.hasNext() && removed < targetRemove) {
+                val e = it.next().value
+                val ttl = if (e.uid < 0) NEGATIVE_UID_CACHE_TTL_MS else POSITIVE_UID_CACHE_TTL_MS
+                if (now - e.cachedAtMs > ttl) {
+                    it.remove()
+                    removed++
+                }
+            }
+            if (uidCache.size >= UID_CACHE_MAX_SIZE) {
+                val it2 = uidCache.entries.iterator()
+                while (it2.hasNext() && removed < targetRemove) {
+                    it2.next()
+                    it2.remove()
+                    removed++
+                }
+            }
+        }
     }
 
     private fun resolveUidCached(
@@ -543,23 +779,72 @@ class NetVpnService : VpnService() {
         dstPort: Int
     ): Int {
         if (legacyBlockingTunnel) return -1
-        uidCache[flowKey]?.let { cached ->
-            if (cached > 0) return cached
-        }
+        val now = System.currentTimeMillis()
+        lookupUidCacheOnly(flowKey, now)?.let { return it }
         val uid = UidResolver.resolve(this, proto, dstIpBytes, dstPort, srcPort, srcIpBytes)
-        if (uid > 0) {
-            if (uidCache.size > 4096) uidCache.clear()
-            uidCache[flowKey] = uid
-        }
+        trimUidCacheIfNeeded(now)
+        uidCache[flowKey] = CachedUid(uid, now)
         return uid
+    }
+
+    private fun syncAutoGameWatcher() {
+        val cfg = GameModeRepository.load(this)
+        if (!isRunning || !cfg.autoDetectForegroundGame) {
+            autoGameJob?.cancel()
+            autoGameJob = null
+            return
+        }
+        if (autoGameJob?.isActive == true) return
+        autoGameJob = scope.launch {
+            var lastPkg: String? = null
+            var nonGameTicks = 0
+            while (isActive && isRunning) {
+                val currentCfg = GameModeRepository.load(this@NetVpnService)
+                if (!currentCfg.autoDetectForegroundGame) break
+                val fg = GameModeEngine.currentForegroundPackage(this@NetVpnService, lastPkg)
+                if (fg != null) lastPkg = fg
+                val isGameFg = fg != null && fg in currentCfg.selectedGames
+                val isTransientSystemUi = fg == packageName || fg == "com.android.systemui"
+
+                if (isGameFg) {
+                    nonGameTicks = 0
+                    if (!currentCfg.enabled) {
+                        autoActivatedByWatcher = true
+                        val next = GameModeRepository.update(this@NetVpnService) { it.copy(enabled = true) }
+                        GameModeEngine.applySettings(this@NetVpnService, next)
+                        GameModeNotificationManager.sync(this@NetVpnService)
+                        TileUpdater.requestGameTileUpdate(this@NetVpnService)
+                        reloadTunnelAsync()
+                    }
+                } else if (!isTransientSystemUi && autoActivatedByWatcher && currentCfg.enabled) {
+                    nonGameTicks++
+                    if (nonGameTicks >= 3) {
+                        autoActivatedByWatcher = false
+                        nonGameTicks = 0
+                        val next = GameModeRepository.update(this@NetVpnService) { it.copy(enabled = false) }
+                        GameModeEngine.applySettings(this@NetVpnService, next)
+                        GameModeNotificationManager.sync(this@NetVpnService)
+                        TileUpdater.requestGameTileUpdate(this@NetVpnService)
+                        reloadTunnelAsync()
+                    }
+                }
+                delay(2_500L)
+            }
+        }
     }
 
     private fun teardownTunnelLocked() {
         isRunning = false
+        GameModeEngine.resetFlowCounters()
+        flowExecutor?.shutdownNow()
+        flowExecutor = null
+        resolvingTcpFlows.clear()
+        resolvingUdpCounts.clear()
         tcpForwarder?.closeAll()
         udpForwarder?.closeAll()
-        priorityTunWriter?.close()
-        priorityTunWriter = null
+        TrafficHub.finishAllActive()
+        directTunWriter?.close()
+        directTunWriter = null
         tunOutput = null
         tcpForwarder = null
         udpForwarder = null
@@ -571,8 +856,13 @@ class NetVpnService : VpnService() {
     }
 
     private fun stopVpnLocked() {
+        autoGameJob?.cancel()
+        autoGameJob = null
+        autoActivatedByWatcher = false
         teardownTunnelLocked()
+        WifiLowLatencyController.setEnabled(this, false)
         TrafficHub.onVpnStopped()
+        GameModeNotificationManager.sync(this)
         TileUpdater.requestAllVpnTilesUpdate(this)
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
     }
@@ -589,15 +879,24 @@ class NetVpnService : VpnService() {
 
     override fun onDestroy() {
         isRunning = false
+        autoGameJob?.cancel()
+        autoGameJob = null
+        WifiLowLatencyController.setEnabled(this, false)
+        GameModeEngine.resetFlowCounters()
+        flowExecutor?.shutdownNow()
+        flowExecutor = null
+        resolvingTcpFlows.clear()
+        resolvingUdpCounts.clear()
         tcpForwarder?.closeAll()
         udpForwarder?.closeAll()
-        priorityTunWriter?.close()
+        directTunWriter?.close()
         tun?.let { runCatching { it.close() } }
         tun = null
         uidCache.clear()
         appNameCache.clear()
         pkgNameCache.clear()
         TrafficHub.onVpnStopped()
+        GameModeNotificationManager.sync(this)
         TileUpdater.requestAllVpnTilesUpdate(this)
         if (activeInstance === this) activeInstance = null
         scope.cancel()

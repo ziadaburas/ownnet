@@ -4,6 +4,7 @@
     <!-- Quick Settings Tiles -->
     <string name="vpn_tile_label">خدمة VPN</string>
     <string name="speed_tile_label">سرعة النت</string>
+    <string name="game_tile_label">وضع الألعاب</string>
     <string name="tile_state_on">يعمل</string>
     <string name="tile_state_off">متوقف</string>
     <string name="profile_tile_empty">بروفايل</string>

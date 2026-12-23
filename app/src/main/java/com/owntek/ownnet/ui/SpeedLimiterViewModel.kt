@@ -16,6 +16,7 @@ import com.owntek.ownnet.data.SpeedLimiterSettings
 import com.owntek.ownnet.vpn.NetVpnService
 import com.owntek.ownnet.vpn.SpeedLimiterEngine
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -106,11 +107,15 @@ class SpeedLimiterViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private var applyJob: Job? = null
+
     private fun updateAndApply(transform: (SpeedLimiterSettings) -> SpeedLimiterSettings) {
         val ctx = getApplication<Application>()
-        val next = SpeedLimiterRepository.update(ctx, transform)
-        viewModelScope.launch(Dispatchers.IO) {
-            SpeedLimiterEngine.applySettings(ctx, next)
+        SpeedLimiterRepository.update(ctx, transform)
+        applyJob?.cancel()
+        applyJob = viewModelScope.launch(Dispatchers.IO) {
+            // نقرأ دائماً أحدث نسخة محفوظة حتى لا تطغى عملية قديمة على تعديل أحدث أثناء الكتابة السريعة
+            SpeedLimiterEngine.applySettings(ctx, SpeedLimiterRepository.load(ctx))
         }
     }
 

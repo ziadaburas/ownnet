@@ -9,12 +9,108 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.locks.LockSupport
 
 /**
- * محرك تحديد السرعة عالي الكفاءة (Token Bucket بدقة النانوثانية):
- * - يعمل خارج خيط قراءة TUN حتى لا يؤثر مطلقاً على التطبيقات غير المقيّدة.
- * - يدعم TCP و UDP والسوكتات المستمرة مع تحكم ديناميكي بنافذة الاستقبال (TCP Flow Control)
- *   ومنع تضخم الطابور (Bufferbloat) للحفاظ على استقرار الألعاب والاتصالات الحية.
- * - يستثني DNS (المنفذ 53) وحزم التحكم (SYN/ACK/FIN/RST) افتراضياً لتجنب انقطاع الاتصال أو ارتفاع الـ Ping.
- * - يطبق التعديلات لحظياً دون قطع أي اتصال مفتوح.
+ * دلو رموز (Token Bucket) عالي الكفاءة مشترك بين محدد السرعة ومحرك الأولوية:
+ * - دفعة (Burst) مخصصة لكل اتجاه:
+ *   * للتحميل (~250ms): تمتص تذبذب الواي فاي و4G فلا تهبط السرعة أبداً عندما يساوي الحد سرعة الخط.
+ *   * للرفع (~120ms): تمنع تكديس حزم الرفع في الراوتر وتبقي الـ Ping منخفضاً.
+ * - دمج الانتظار الصغير (Coalescing < 2ms): يمنع آلاف عمليات النوم والاستيقاظ (futex) في الثانية
+ *   عند السرعات العالية مع بقاء متوسط المعدل دقيقاً 100%.
+ * - [charge]: للحزم التفاعلية الصغيرة (ألعاب/صوت/طلبات خفيفة) — تُخصم من الرصيد دون أي تأخير.
+ * - [tryPass]: لحزم UDP الثقيلة — تمرير فوري أو إسقاط (Policing) دون أي انتظار يرفع الـ Ping.
+ */
+internal class RateTokenBucket(
+    initialRate: Long,
+    private val burstFraction: Double = 0.20,
+    private val maxBurstCap: Double = 524_288.0
+) {
+
+    @Volatile
+    var rateBytesPerSec: Long = initialRate
+        private set
+
+    private var tokens: Double = maxBurstFor(initialRate)
+    private var lastRefillNanos: Long = System.nanoTime()
+
+    private fun maxBurstFor(rate: Long): Double {
+        if (rate <= 0L) return 0.0
+        val r = rate.toDouble()
+        return maxOf(r * burstFraction, minOf(r, 4096.0)).coerceAtMost(maxBurstCap)
+    }
+
+    private fun refillLocked(now: Long) {
+        val rate = rateBytesPerSec
+        val elapsed = now - lastRefillNanos
+        lastRefillNanos = now
+        if (elapsed <= 0L || rate <= 0L) return
+        tokens = (tokens + elapsed * 1e-9 * rate.toDouble()).coerceAtMost(maxBurstFor(rate))
+    }
+
+    @Synchronized
+    fun setRate(newRate: Long) {
+        if (newRate == rateBytesPerSec) return
+        refillLocked(System.nanoTime())
+        rateBytesPerSec = newRate
+        if (newRate <= 0L) {
+            tokens = 0.0
+            return
+        }
+        val maxBurst = maxBurstFor(newRate)
+        if (tokens > maxBurst) tokens = maxBurst
+        // لا نترك ديناً قديماً يعاقب المعدل الجديد بعد تغييره
+        val maxDebt = maxOf(newRate * 0.20, 4096.0)
+        if (tokens < -maxDebt) tokens = -maxDebt
+    }
+
+    /**
+     * يحجز [bytes] ويعيد مدة الانتظار المطلوبة بالنانوثانية (0 = مرور فوري).
+     * إذا كان التأخير المطلوب أقل من [minWaitNanos] نمرر الحزمة الآن ونبقي الدين للحزمة التالية
+     * لتفادي تبديل الخيوط المفرط عند السرعات العالية.
+     */
+    @Synchronized
+    fun reserve(bytes: Int, minWaitNanos: Long = 2_000_000L): Long {
+        val rate = rateBytesPerSec
+        if (rate <= 0L || bytes <= 0) return 0L
+        refillLocked(System.nanoTime())
+        tokens -= bytes.toDouble()
+        if (tokens >= 0.0) return 0L
+        val waitNanos = ((-tokens) / rate.toDouble() * 1_000_000_000.0).toLong()
+        return if (waitNanos >= minWaitNanos) waitNanos else 0L
+    }
+
+    /** خصم بدون انتظار مع سقف للدين (للحزم التفاعلية الصغيرة). */
+    @Synchronized
+    fun charge(bytes: Int) {
+        val rate = rateBytesPerSec
+        if (rate <= 0L || bytes <= 0) return
+        refillLocked(System.nanoTime())
+        val floor = -maxOf(rate * 0.20, 4096.0)
+        tokens = (tokens - bytes.toDouble()).coerceAtLeast(floor)
+    }
+
+    /**
+     * تمرير فوري إذا لم يتجاوز التراكم [maxDebtSec] من المعدل، وإلا إسقاط فوري بدون خصم.
+     * صفر انتظار لـ UDP حتى لا تتراكم حزم قديمة ولا يرتفع Ping الألعاب.
+     */
+    @Synchronized
+    fun tryPass(bytes: Int, maxDebtSec: Double): Boolean {
+        val rate = rateBytesPerSec
+        if (rate <= 0L || bytes <= 0) return true
+        refillLocked(System.nanoTime())
+        val allowedDebt = maxOf(rate * maxDebtSec, 2048.0)
+        if (tokens - bytes < -allowedDebt) return false
+        tokens -= bytes.toDouble()
+        return true
+    }
+}
+
+/**
+ * محرك تحديد السرعة:
+ * - TCP: تنظيم دقيق + تصغير مخزن الاستقبال (SO_RCVBUF) بنسبة 400ms من الحد، فيتباطأ الخادم
+ *   نفسه عبر نافذة TCP بدلاً من تكديس ميجابايتات داخل الهاتف والراوتر (السبب الرئيسي لارتفاع الـ Ping).
+ * - دفعة تحميل 250ms ودمج نوم (< 2ms): تضمن بلوغ 100% من الحد فعلياً حتى عندما يساوي الحد سرعة النت.
+ * - UDP: لا انتظار إطلاقاً. الحزم الصغيرة (ألعاب/صوت <= 512B) تمر فوراً وتُحتسب من الرصيد،
+ *   والحزم الثقيلة (مثل QUIC) تُمرَّر أو تُسقط فوراً دون تكديس أو تأخير.
+ * - يستثني DNS (المنفذ 53) افتراضياً.
  */
 object SpeedLimiterEngine {
 
@@ -28,64 +124,24 @@ object SpeedLimiterEngine {
         val limitedUids: Set<Int>
     )
 
-    private class TokenBucket(@Volatile var rateBytesPerSec: Long) {
-        private var tokens: Double = initialBurst(rateBytesPerSec)
-        private var lastRefillNanos: Long = System.nanoTime()
-
-        private fun initialBurst(rate: Long): Double {
-            if (rate <= 0L) return 0.0
-            return if (rate >= 1500L) {
-                (rate * 0.20).coerceIn(1500.0, 262_144.0)
-            } else {
-                rate.toDouble().coerceAtLeast(64.0)
-            }
-        }
-
-        @Synchronized
-        fun updateRate(newRate: Long) {
-            if (rateBytesPerSec == newRate) return
-            rateBytesPerSec = newRate
-            val maxBurst = initialBurst(newRate)
-            tokens = tokens.coerceIn(0.0, maxBurst)
-            lastRefillNanos = System.nanoTime()
-        }
-
-        /**
-         * يحجز [bytes] من الرصيد ويعيد مدة الانتظار بالنانوثانية (>= 0).
-         * في وضع [rejectIfOverloaded] (لـ UDP)، يعيد -1 إذا تجاوز التراكم الحد الأقصى للتأخير
-         * لمنع تراكم حزم قديمة في الألعاب والمكالمات.
-         */
-        @Synchronized
-        fun reserveNanos(bytes: Int, rejectIfOverloaded: Boolean): Long {
-            val rate = rateBytesPerSec
-            if (rate <= 0L || bytes <= 0) return 0L
-
-            val now = System.nanoTime()
-            val elapsedNanos = (now - lastRefillNanos).coerceAtLeast(0L)
-            lastRefillNanos = now
-
-            val maxBurst = initialBurst(rate)
-            val refill = (elapsedNanos / 1_000_000_000.0) * rate.toDouble()
-            tokens = (tokens + refill).coerceAtMost(maxBurst)
-
-            if (rejectIfOverloaded) {
-                // أقصى دين مسموح لـ UDP: ~400ms أو حزمتان كحد أدنى لمنع Bufferbloat في الألعاب
-                val maxDebt = maxOf(3000.0, rate * 0.40)
-                if (tokens < -maxDebt) {
-                    return -1L
-                }
-            }
-
-            tokens -= bytes.toDouble()
-            if (tokens >= 0.0) return 0L
-
-            val waitSec = (-tokens) / rate.toDouble()
-            return (waitSec * 1_000_000_000.0).toLong().coerceAtLeast(0L)
-        }
-    }
-
     private const val SHARED_KEY = -1
-    private const val MAX_PARK_SLICE_NANOS = 40_000_000L // 40ms لاستجابة فورية عند تغيير السرعة أو إغلاق الاتصال
+    private const val MAX_PARK_SLICE_NANOS = 20_000_000L
+
+    private const val DOWNLOAD_BURST_FRACTION = 0.25
+    private const val DOWNLOAD_MAX_BURST_BYTES = 524_288.0 // 512 KB
+    private const val UPLOAD_BURST_FRACTION = 0.12
+    private const val UPLOAD_MAX_BURST_BYTES = 131_072.0   // 128 KB
+
+    /** الحزم الأصغر من هذا تُعتبر تفاعلية (ألعاب، رسائل، طلبات خفيفة) فلا تنتظر أبداً. */
+    private const val INTERACTIVE_TCP_BYTES = 384
+    private const val INTERACTIVE_UDP_BYTES = 512
+    /** تحت هذا المعدل (14 KB/s) يكون التقييد صارماً لكل البايتات. */
+    private const val INTERACTIVE_BYPASS_MIN_RATE = 14_000L
+    /** تسامح إضافي بسيط بعد الدفعة لحزم UDP الثقيلة قبل الإسقاط الفوري. */
+    private const val UDP_MAX_DEBT_SEC = 0.04
+
+    /** حجم مخزن الاستقبال عند إزالة الحد عن اتصال كان مقيّداً. */
+    const val UNLIMITED_RCVBUF_BYTES = 4 * 1024 * 1024
 
     private val versionCounter = AtomicInteger(1)
 
@@ -100,8 +156,8 @@ object SpeedLimiterEngine {
         limitedUids = emptySet()
     )
 
-    private val downloadBuckets = ConcurrentHashMap<Int, TokenBucket>()
-    private val uploadBuckets = ConcurrentHashMap<Int, TokenBucket>()
+    private val downloadBuckets = ConcurrentHashMap<Int, RateTokenBucket>()
+    private val uploadBuckets = ConcurrentHashMap<Int, RateTokenBucket>()
 
     fun reloadFromRepository(context: Context) {
         val settings = SpeedLimiterRepository.load(context)
@@ -118,7 +174,7 @@ object SpeedLimiterEngine {
         val nextDown = settings.downloadLimitBytesPerSec
         val nextUp = settings.uploadLimitBytesPerSec
 
-        config = ActiveConfig(
+        val next = ActiveConfig(
             version = nextVersion,
             enabled = settings.enabled && uids.isNotEmpty() && (nextDown > 0L || nextUp > 0L),
             downloadBytesPerSec = nextDown,
@@ -127,27 +183,25 @@ object SpeedLimiterEngine {
             exemptDns = settings.exemptDns,
             limitedUids = uids
         )
+        config = next
 
-        // تحديث معدلات الـ Buckets الحالية وتنظيف غير المستخدمة
-        if (!config.enabled) {
+        if (!next.enabled) {
             downloadBuckets.clear()
             uploadBuckets.clear()
         } else {
             downloadBuckets.entries.removeIf { (k, b) ->
-                val keep = (config.scope == SpeedLimitScope.SHARED && k == SHARED_KEY) ||
-                    (config.scope == SpeedLimitScope.PER_APP && k in uids)
-                if (keep) b.updateRate(nextDown)
+                val keep = (next.scope == SpeedLimitScope.SHARED && k == SHARED_KEY) ||
+                    (next.scope == SpeedLimitScope.PER_APP && k in uids)
+                if (keep) b.setRate(nextDown)
                 !keep
             }
             uploadBuckets.entries.removeIf { (k, b) ->
-                val keep = (config.scope == SpeedLimitScope.SHARED && k == SHARED_KEY) ||
-                    (config.scope == SpeedLimitScope.PER_APP && k in uids)
-                if (keep) b.updateRate(nextUp)
+                val keep = (next.scope == SpeedLimitScope.SHARED && k == SHARED_KEY) ||
+                    (next.scope == SpeedLimitScope.PER_APP && k in uids)
+                if (keep) b.setRate(nextUp)
                 !keep
             }
         }
-
-        // عند تغير versionCounter تخرج الخيوط تلقائياً من LockSupport.parkNanos خلال أجزاء من الثانية بدون قفل عالمي
     }
 
     fun downloadLimitFor(uid: Int, destPort: Int): Long {
@@ -167,7 +221,7 @@ object SpeedLimiterEngine {
     }
 
     /**
-     * حجم القطعة المثالي لقراءة/كتابة TCP بحيث يكون التقييد سلساً حتى عند السرعات المنخفضة بالبايت أو الكيلو.
+     * حجم القطعة المثالي لقراءة/كتابة TCP بحيث يكون التقييد سلساً حتى عند السرعات المنخفضة جداً.
      */
     fun recommendedTcpChunkSize(limitBytesPerSec: Long, maxPayload: Int): Int {
         if (limitBytesPerSec <= 0L) return maxPayload
@@ -179,6 +233,17 @@ object SpeedLimiterEngine {
     }
 
     /**
+     * حجم مخزن الاستقبال (SO_RCVBUF) المناسب لاتصال TCP مقيّد التحميل.
+     * ≈ 400ms من الحد: يكفي لبلوغ 100% من الحد حتى مع زمن استجابة مرتفع على 4G/سيرفرات بعيدة،
+     * ويمنع في الوقت نفسه تكديس ميجابايتات داخل الهاتف والراوتر.
+     * يعيد 0 إذا لم يكن هناك حد (اترك الضبط التلقائي للنظام دون تغيير).
+     */
+    fun recommendedReceiveBuffer(limitBytesPerSec: Long): Int {
+        if (limitBytesPerSec <= 0L) return 0
+        return (limitBytesPerSec * 2L / 5L).coerceIn(16_384L, 4_194_304L).toInt()
+    }
+
+    /**
      * حجم نافذة الاستقبال المعلَنة في TCP للرفع (Flow Control) لمنع تراكم الطابور عند تقييد الرفع.
      */
     fun recommendedUploadWindowCap(uid: Int, destPort: Int): Int {
@@ -187,8 +252,23 @@ object SpeedLimiterEngine {
         return upLimit.coerceIn(2048L, 65535L).toInt()
     }
 
+    private fun bucketFor(c: ActiveConfig, uid: Int, isDownload: Boolean, rate: Long): RateTokenBucket {
+        val key = if (c.scope == SpeedLimitScope.SHARED) SHARED_KEY else uid
+        val map = if (isDownload) downloadBuckets else uploadBuckets
+        val bucket = map.computeIfAbsent(key) {
+            if (isDownload) {
+                RateTokenBucket(rate, DOWNLOAD_BURST_FRACTION, DOWNLOAD_MAX_BURST_BYTES)
+            } else {
+                RateTokenBucket(rate, UPLOAD_BURST_FRACTION, UPLOAD_MAX_BURST_BYTES)
+            }
+        }
+        if (bucket.rateBytesPerSec != rate) bucket.setRate(rate)
+        return bucket
+    }
+
     /**
-     * استهلاك رصيد لتدفق TCP (تحميل أو رفع). ينتظر بدقة عالية ويتوقف فوراً إذا أُغلق الاتصال أو تغير الإعداد.
+     * استهلاك رصيد لتدفق TCP (تحميل أو رفع). ينتظر بدقة ويتوقف فوراً إذا أُغلق الاتصال أو تغير الإعداد.
+     * الحزم التفاعلية الصغيرة تُحتسب بدون انتظار حتى لا يرتفع زمن الاستجابة.
      */
     fun acquireTcp(
         uid: Int,
@@ -206,21 +286,22 @@ object SpeedLimiterEngine {
         val rate = if (isDownload) c.downloadBytesPerSec else c.uploadBytesPerSec
         if (rate <= 0L) return
 
-        val key = if (c.scope == SpeedLimitScope.SHARED) SHARED_KEY else uid
-        val map = if (isDownload) downloadBuckets else uploadBuckets
-        val bucket = map.computeIfAbsent(key) { TokenBucket(rate) }
-        if (bucket.rateBytesPerSec != rate) bucket.updateRate(rate)
-
-        val waitNanos = bucket.reserveNanos(bytes, rejectIfOverloaded = false)
+        val bucket = bucketFor(c, uid, isDownload, rate)
+        if (bytes <= INTERACTIVE_TCP_BYTES && rate >= INTERACTIVE_BYPASS_MIN_RATE) {
+            bucket.charge(bytes)
+            return
+        }
+        val waitNanos = bucket.reserve(bytes)
         if (waitNanos > 0L) {
             sleepInterruptible(waitNanos, c.version, isCancelled)
         }
     }
 
     /**
-     * استهلاك رصيد لحزمة UDP (تحميل أو رفع).
-     * يعيد `true` إذا ينبغي تمرير الحزمة، و `false` إذا كانت الحزمة زائدة عن الحد بشكل يسبب تأخيراً عالياً (Anti-Bufferbloat).
+     * استهلاك رصيد لحزمة UDP (تحميل أو رفع) بدون أي انتظار.
+     * يعيد `true` لتمرير الحزمة فوراً، و `false` لإسقاطها عند تجاوز الحد.
      */
+    @Suppress("UNUSED_PARAMETER")
     fun acquireUdp(
         uid: Int,
         destPort: Int,
@@ -237,17 +318,12 @@ object SpeedLimiterEngine {
         val rate = if (isDownload) c.downloadBytesPerSec else c.uploadBytesPerSec
         if (rate <= 0L) return true
 
-        val key = if (c.scope == SpeedLimitScope.SHARED) SHARED_KEY else uid
-        val map = if (isDownload) downloadBuckets else uploadBuckets
-        val bucket = map.computeIfAbsent(key) { TokenBucket(rate) }
-        if (bucket.rateBytesPerSec != rate) bucket.updateRate(rate)
-
-        val waitNanos = bucket.reserveNanos(bytes, rejectIfOverloaded = true)
-        if (waitNanos < 0L) return false
-        if (waitNanos > 0L) {
-            sleepInterruptible(waitNanos, c.version, isCancelled)
+        val bucket = bucketFor(c, uid, isDownload, rate)
+        if (bytes <= INTERACTIVE_UDP_BYTES && rate >= INTERACTIVE_BYPASS_MIN_RATE) {
+            bucket.charge(bytes)
+            return true
         }
-        return !isCancelled()
+        return bucket.tryPass(bytes, UDP_MAX_DEBT_SEC)
     }
 
     private fun sleepInterruptible(
@@ -259,8 +335,7 @@ object SpeedLimiterEngine {
         while (!isCancelled() && config.version == expectedVersion) {
             val remainingNanos = deadline - System.nanoTime()
             if (remainingNanos <= 0L) break
-            val slice = if (remainingNanos > MAX_PARK_SLICE_NANOS) MAX_PARK_SLICE_NANOS else remainingNanos
-            LockSupport.parkNanos(slice)
+            LockSupport.parkNanos(minOf(remainingNanos, MAX_PARK_SLICE_NANOS))
             if (Thread.interrupted()) {
                 Thread.currentThread().interrupt()
                 break

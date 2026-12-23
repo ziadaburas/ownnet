@@ -29,13 +29,36 @@ object UidResolver {
         return try {
             val cm = cachedCm ?: (ctx.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager)
                 .also { cachedCm = it }
-            val localAddress = if (localIpBytes != null) {
-                InetSocketAddress(InetAddress.getByAddress(localIpBytes), localPort)
+            val localInet = localIpBytes?.let { InetAddress.getByAddress(it) }
+            val localAddress = if (localInet != null) {
+                InetSocketAddress(localInet, localPort)
             } else {
                 InetSocketAddress(localPort)
             }
             val remoteAddress = InetSocketAddress(InetAddress.getByAddress(remoteIpBytes), remotePort)
-            cm.getConnectionOwnerUid(protocol, localAddress, remoteAddress)
+            val uid = cm.getConnectionOwnerUid(protocol, localAddress, remoteAddress)
+            if (uid >= 0 || protocol != 17) return uid
+
+            // بالنسبة لحزم UDP غير المتصلة (Unconnected DatagramSocket)، قد يكون العنوان البعيد في النواة صفرياً
+            val wildcardRemote = InetSocketAddress(
+                InetAddress.getByAddress(ByteArray(remoteIpBytes.size)),
+                0
+            )
+            val fallbackUid = runCatching {
+                cm.getConnectionOwnerUid(protocol, localAddress, wildcardRemote)
+            }.getOrDefault(-1)
+            if (fallbackUid >= 0) return fallbackUid
+
+            if (localInet != null) {
+                val wildcardLocal = InetSocketAddress(
+                    InetAddress.getByAddress(ByteArray(localIpBytes.size)),
+                    localPort
+                )
+                return runCatching {
+                    cm.getConnectionOwnerUid(protocol, wildcardLocal, wildcardRemote)
+                }.getOrDefault(-1)
+            }
+            -1
         } catch (e: Exception) {
             Log.w(TAG, "resolve failed: ${e.message}")
             -1

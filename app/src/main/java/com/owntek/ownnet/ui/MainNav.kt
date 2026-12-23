@@ -21,6 +21,7 @@ import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.SettingsEthernet
 import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material.icons.filled.SportsEsports
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -42,15 +43,21 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import com.owntek.ownnet.data.GameModeSettings
 import com.owntek.ownnet.data.NetworkConfig
 import com.owntek.ownnet.ui.theme.ClassicIconBadge
 import com.owntek.ownnet.ui.theme.ClassicStatusPill
 import com.owntek.ownnet.ui.theme.OwnNetColors
 import com.owntek.ownnet.util.ArabicLocale
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 
 @Composable
-fun MainNav() {
+fun MainNav(
+    requestedRoute: StateFlow<String?> = MutableStateFlow(null),
+    onRouteConsumed: () -> Unit = {}
+) {
     val nav = rememberNavController()
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val coroutineScope = rememberCoroutineScope()
@@ -63,11 +70,14 @@ fun MainNav() {
     val statsVm: StatsViewModel = viewModel()
     val settingsVm: SettingsViewModel = viewModel()
     val netConfigVm: NetworkConfigViewModel = viewModel()
+    val gameModeVm: GameModeViewModel = viewModel()
 
     val vpnRunning by connectionsVm.vpnRunning.collectAsState()
     val speedRunning by settingsVm.speedRunning.collectAsState()
     val speedVisible by settingsVm.speedNotificationVisible.collectAsState()
     val netConfig by netConfigVm.config.collectAsState()
+    val gameSettings by gameModeVm.settings.collectAsState()
+    val pendingExternalRoute by requestedRoute.collectAsState()
     val currentRoute = nav.currentBackStackEntryAsState().value?.destination?.route ?: "home"
 
     val context = LocalContext.current
@@ -86,7 +96,8 @@ fun MainNav() {
         Triple("priority", "الأولوية", Icons.Filled.Bolt)
     )
 
-    val isSubScreen = currentRoute == "mtu" ||
+    val isSubScreen = currentRoute == "game_mode" ||
+        currentRoute == "mtu" ||
         currentRoute == "dns" ||
         currentRoute == "stats" ||
         currentRoute == "notifications"
@@ -96,6 +107,7 @@ fun MainNav() {
         "apps" -> "جدار الحماية والتطبيقات"
         "limiter" -> "تحديد سرعة الإنترنت"
         "priority" -> "أولوية الشبكة"
+        "game_mode" -> "وضع الألعاب وتحسين البنج"
         "stats" -> "إحصائيات الاستهلاك"
         "notifications" -> "الإشعارات ومراقب السرعة"
         "mtu" -> "تعديل حجم MTU"
@@ -126,6 +138,18 @@ fun MainNav() {
         }
     }
 
+    LaunchedEffect(pendingExternalRoute) {
+        val target = pendingExternalRoute
+        if (!target.isNullOrBlank()) {
+            onRouteConsumed()
+            if (currentRoute != target) {
+                nav.navigate(target) {
+                    launchSingleTop = true
+                }
+            }
+        }
+    }
+
     ModalNavigationDrawer(
         drawerState = drawerState,
         drawerContent = {
@@ -135,6 +159,7 @@ fun MainNav() {
                 speedRunning = speedRunning,
                 speedVisible = speedVisible,
                 netConfig = netConfig,
+                gameSettings = gameSettings,
                 currentRoute = currentRoute,
                 onSelectRoute = ::navigateFromDrawer
             )
@@ -208,6 +233,7 @@ fun MainNav() {
                 composable("apps") { AppsScreen(appsVm) }
                 composable("limiter") { SpeedLimiterScreen(limiterVm) }
                 composable("priority") { PriorityScreen(priorityVm) }
+                composable("game_mode") { GameModeScreen(gameModeVm) }
                 composable("stats") { StatsScreen(statsVm) }
                 composable("notifications") { NotificationsScreen(settingsVm) }
                 composable("mtu") { MtuSettingsScreen(netConfigVm) }
@@ -224,6 +250,7 @@ private fun OwnNetDrawerSheet(
     speedRunning: Boolean,
     speedVisible: Boolean,
     netConfig: NetworkConfig,
+    gameSettings: GameModeSettings,
     currentRoute: String,
     onSelectRoute: (String) -> Unit
 ) {
@@ -312,6 +339,34 @@ private fun OwnNetDrawerSheet(
                     .padding(horizontal = 12.dp, vertical = 14.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                Text(
+                    text = "الألعاب والأداء",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = OwnNetColors.SilverMuted,
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                )
+
+                val gameActive = gameSettings.enabled && vpnRunning
+                val gameSummary = when {
+                    gameActive -> "نشط • المسار المباشر وعزل الخلفية"
+                    gameSettings.enabled -> "مفعّل • بانتظار تشغيل VPN"
+                    else -> "تحسين البنج ومنع الدمج الوهمي"
+                }
+                DrawerOptionCard(
+                    title = "وضع الألعاب",
+                    subtitle = gameSummary,
+                    icon = Icons.Filled.SportsEsports,
+                    selected = currentRoute == "game_mode",
+                    featureActive = gameActive,
+                    onClick = { onSelectRoute("game_mode") }
+                )
+
+                HorizontalDivider(
+                    modifier = Modifier.padding(vertical = 4.dp),
+                    color = OwnNetColors.CharcoalBorder.copy(alpha = 0.6f)
+                )
+
                 Text(
                     text = "المراقبة والإحصائيات",
                     style = MaterialTheme.typography.labelMedium,

@@ -477,6 +477,19 @@ fun NotificationsScreen(vm: SettingsViewModel = viewModel()) {
                                     Text("إضافة سرعة النت")
                                 }
                             }
+                            OutlinedButton(
+                                onClick = {
+                                    requestAddQsTile(
+                                        ctx,
+                                        "com.owntek.ownnet.tile.GameModeTileService",
+                                        R.string.game_tile_label,
+                                        R.drawable.ic_tile_game
+                                    )
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("إضافة وضع الألعاب")
+                            }
                             if (profiles.isNotEmpty()) {
                                 Text(
                                     text = "اختصارات البروفايلات (تشغّل VPN + الحظر + البروفايل):",
